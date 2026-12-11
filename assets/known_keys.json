@@ -1,0 +1,260 @@
+[
+  {
+    "device": "ADT-3",
+    "manufacturer": "amlogic",
+    "algorithm": "SHA256_RSA2048",
+    "sha1": "294dbb09016c013c57750edce0df0187409d56ce"
+  },
+  {
+    "device": "Pixel 3",
+    "manufacturer": "google",
+    "algorithm": "SHA256_RSA2048",
+    "sha1": "ad8569837cc06521720a35357475f87283b59234"
+  },
+  {
+    "device": "Pixel 4",
+    "manufacturer": "google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "8c44014b96f0f41f3daa3825d4af410233372b65"
+  },
+  {
+    "device": "Pixel 5",
+    "manufacturer": "google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "6908461c2ccd5568d1f39016a9da5aec5b10a785"
+  },
+  {
+    "device": "Pixel 5a",
+    "manufacturer": "google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "14e3fd68feb4fe7c9837787ed218d083050574da"
+  },
+  {
+    "device": "Pixel 6",
+    "manufacturer": "google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "85322346680a860c091fa14a64cef1fe4a3ffe31"
+  },
+  {
+    "device": "Pixel 6pro",
+    "manufacturer": "google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "5f9cdcb2a3e84c93eb031529eb7b3a05b1887861"
+  },
+  {
+    "device": "Xiaomi Phone",
+    "manufacturer": "Mi",
+    "algorithm": "SHA256_RSA2048",
+    "sha1": "b2a02f1e56e366d727a1a8e089762fe0b91bbc84"
+  },
+  {
+    "device": "Pixel 7",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "572d31e590179862f896f8d71b93a39e93403d5f"
+  },
+  {
+    "device": "Pixel 7 vbmeta_system key",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "f88ba4bd6e5518bf185ce8106c6a9a1b997c0c20"
+  },
+  {
+    "device": "Pixel 7 Pro",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "5dc124fbe57e84081995a14f5cbb6bd7cc30407a"
+  },
+  {
+    "device": "Pixel 7a",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "6690bcc2be14ff28a1622531a940bcfffc4382c9"
+  },
+  {
+    "device": "Pixel 7a vbmeta_system",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "0d783fa67143be62c899029d33f8e4a8f1df5492"
+  },
+  {
+    "device": "Android 12/13/14 GSI",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "1ffb1af796b18ebf40d18faed213f686720f73f2"
+  },
+  {
+    "device": "qcar-gsi.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "594f70f6344799cb39fa2fc569a0c646d716a060"
+  },
+  {
+    "device": "q-gsi.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "144820003f9d46c96e9090dcf0e4feb84ca84810"
+  },
+  {
+    "device": "r-gsi.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "e3cc565489737d7c5a54fff8337fe4279783c8ce"
+  },
+  {
+    "device": "s-gsi.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "152cb9d664a600bd37fa1ea6713816a4f3265243"
+  },
+  {
+    "device": "t-gsi.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "b42c87bedcf600d7bebe3dbade2444e9724c3159"
+  },
+  {
+    "device": "OnePlus 9",
+    "manufacturer": "OnePlus",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "dcd6a21568bb4d10c8c267ff0a122c6597b4a045"
+  },
+  {
+    "device": "Pixel 8a",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "55d5984c35ea794ec512282f7d97e49a93871e13"
+  },
+  {
+    "device": "ogki-key0.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "6b7cab252fdec53dfbd760937923240ef7e46e48"
+  },
+  {
+    "device": "ogki-key1.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "b0d336555529952abebfdbf01aeb8ffc75346b26"
+  },
+  {
+    "device": "ogki-key10.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "6108ff3be60fcd3e277b92c76352a15d66bcdfe3"
+  },
+  {
+    "device": "ogki-key11.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "f1cadd2c5e17373d8f9b2b860fbe666066caae31"
+  },
+  {
+    "device": "ogki-key12.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "ae96775d45036114bf3b92cba8b1f183ca7e0d03"
+  },
+  {
+    "device": "ogki-key13.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "36f94bef6dc983ed5d8179635970e753214dcb7a"
+  },
+  {
+    "device": "ogki-key14.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "7501c6e53cc89db7df9bb5b17af06a0fcda09780"
+  },
+  {
+    "device": "ogki-key15.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "254661f04dce7715de039f570eb18a51c595cc06"
+  },
+  {
+    "device": "ogki-key16.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "35aed9d56a9f2f6510eee37ca185713f53bd657f"
+  },
+  {
+    "device": "ogki-key17.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "a1ee6188b694518e34e2982df89f13464952eee2"
+  },
+  {
+    "device": "ogki-key2.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "4d1eb47c104f56ff0db5401f3673f325582d04dd"
+  },
+  {
+    "device": "ogki-key3.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "8915f314bff9a92a3d99184d0287dcacc3cab742"
+  },
+  {
+    "device": "ogki-key4.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "48271d3cc0e24f4c726e85205f60537cfd2f8972"
+  },
+  {
+    "device": "ogki-key5.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "34fa09b4aff8cccaa1877d257f95edb8b6cdf21b"
+  },
+  {
+    "device": "ogki-key6.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "df8d5dc4255d69ed7071b4d956897c1aacc1e572"
+  },
+  {
+    "device": "ogki-key7.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "9231aedb402f4cf81659a361955eff75d7a08877"
+  },
+  {
+    "device": "ogki-key8.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "d108902838f913ca02f9301fe7a690baf076a840"
+  },
+  {
+    "device": "ogki-key9.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "3145906328160acfef28bd379aa0fa52723c35cb"
+  },
+  {
+    "device": "gki-oem-2024.avbpubkey",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "1beece88cb28960546f2793f2f58fe2b01918cb3"
+  },
+  {
+    "device": "TV GKI",
+    "manufacturer": "Google",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "dff9e765544f012913b6c335aaeff79108cad10e"
+  },
+  {
+    "device": "2026 test key (RSA-2048)",
+    "manufacturer": "Synaptics",
+    "algorithm": "SHA256_RSA2048",
+    "sha1": "266e3300be852e969322076087cf6e7adc2222b4"
+  },
+  {
+    "device": "2026 test key (RSA-4096)",
+    "manufacturer": "Synaptics",
+    "algorithm": "SHA256_RSA4096",
+    "sha1": "71f10a1fddbd1c7f73af17bb9ef06a80b90d2ba1"
+  }
+]
