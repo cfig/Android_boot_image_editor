@@ -1,0 +1,38 @@
+[package]
+name = "android_boot_image_editor"
+version = "0.2.0"
+edition = "2021"
+description = "Fast, zero-dependency CLI for inspecting, unpacking, repacking, and signing Android boot/vbmeta images"
+license = "Apache-2.0"
+repository = "https://github.com/yuyezhong/rust_abe"
+
+[[bin]]
+name = "amg"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+hex = "0.4"
+iana-time-zone = "0.1"
+lz4_flex = "0.14"
+lzma-rs = "0.3"
+rsa = { version = "0.9", features = ["sha2"] }
+ruzstd = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = 3

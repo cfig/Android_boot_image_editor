@@ -1,0 +1,398 @@
+use std::fs;
+use std::process::Command;
+
+use android_boot_image_editor::format::avb::{
+    append_hash_footer, compute_hash, AvbAlgorithmType, AvbDescriptor, AvbFooterConfig,
+    AvbHashDescriptor, VbmetaImage,
+};
+use android_boot_image_editor::format::boot::BootImage;
+use android_boot_image_editor::format::vendor_boot::{
+    VendorBootImage, VendorRamdiskFragment, VendorRamdiskType,
+};
+use android_boot_image_editor::ramdisk::compress::{compress, CompressionFormat};
+use android_boot_image_editor::ramdisk::cpio::{
+    write_cpio, CpioEntry, S_IFCHR, S_IFDIR, S_IFLNK, S_IFREG,
+};
+use tempfile::TempDir;
+
+fn amg_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_amg")
+}
+
+fn make_sample_ramdisk(fmt: CompressionFormat) -> Vec<u8> {
+    let entries = vec![
+        CpioEntry {
+            path: "dev".to_string(),
+            ino: 1,
+            mode: S_IFDIR | 0o755,
+            uid: 0,
+            gid: 0,
+            nlink: 2,
+            mtime: 0,
+            devmajor: 0,
+            devminor: 0,
+            rdevmajor: 0,
+            rdevminor: 0,
+            data: Vec::new(),
+        },
+        CpioEntry {
+            path: "dev/console".to_string(),
+            ino: 2,
+            mode: S_IFCHR | 0o600,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            mtime: 0,
+            devmajor: 0,
+            devminor: 0,
+            rdevmajor: 5,
+            rdevminor: 1,
+            data: Vec::new(),
+        },
+        CpioEntry {
+            path: "init".to_string(),
+            ino: 3,
+            mode: S_IFREG | 0o750,
+            uid: 0,
+            gid: 2000,
+            nlink: 1,
+            mtime: 0,
+            devmajor: 0,
+            devminor: 0,
+            rdevmajor: 0,
+            rdevminor: 0,
+            data: b"#!/system/bin/sh\necho orig\n".to_vec(),
+        },
+        CpioEntry {
+            path: "sbin".to_string(),
+            ino: 4,
+            mode: S_IFDIR | 0o750,
+            uid: 0,
+            gid: 0,
+            nlink: 2,
+            mtime: 0,
+            devmajor: 0,
+            devminor: 0,
+            rdevmajor: 0,
+            rdevminor: 0,
+            data: Vec::new(),
+        },
+        CpioEntry {
+            path: "sbin/adbd".to_string(),
+            ino: 5,
+            mode: S_IFLNK | 0o777,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            mtime: 0,
+            devmajor: 0,
+            devminor: 0,
+            rdevmajor: 0,
+            rdevminor: 0,
+            data: b"/system/bin/adbd".to_vec(),
+        },
+    ];
+    compress(&write_cpio(&entries).unwrap(), fmt).unwrap()
+}
+
+#[test]
+fn e2e_help_timezone_localization() {
+    let shanghai = Command::new(amg_bin())
+        .arg("--help")
+        .env("TZ", "Asia/Shanghai")
+        .output()
+        .unwrap();
+    assert!(shanghai.status.success());
+    let zh_out = String::from_utf8_lossy(&shanghai.stdout);
+    assert!(zh_out.contains("Android 引导镜像编辑器"));
+    assert!(zh_out.contains("查看镜像元信息"));
+
+    for tz in ["Asia/Taipei", "Asia/Singapore", "UTC"] {
+        let out = Command::new(amg_bin())
+            .arg("--help")
+            .env("TZ", tz)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let en_out = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            en_out.contains("Android Boot Image Editor"),
+            "expected English help for TZ={tz}"
+        );
+    }
+}
+
+#[test]
+fn e2e_completions_generation() {
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let out = Command::new(amg_bin())
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "completions {shell} failed");
+        assert!(!out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn e2e_boot_unpack_edit_pack_and_vbmeta_workflow() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Create a signed boot.img v4 with AVB hash footer.
+    let boot = BootImage {
+        header_version: 4,
+        page_size: 4096,
+        os_version: Some("14.0.0".to_string()),
+        os_patch_level: Some("2024-06".to_string()),
+        cmdline: "console=ttyS0".to_string(),
+        name: String::new(),
+        kernel_addr: 0,
+        ramdisk_addr: 0,
+        second_addr: 0,
+        tags_addr: 0,
+        dtb_addr: 0,
+        kernel: b"FAKE_GKI_KERNEL".to_vec(),
+        ramdisk: make_sample_ramdisk(CompressionFormat::Lz4Legacy),
+        second: Vec::new(),
+        recovery_dtbo: Vec::new(),
+        dtb: Vec::new(),
+        boot_signature: Vec::new(),
+        gki_signature: Vec::new(),
+        original_size: 0,
+    };
+    let raw_boot = boot.to_bytes().unwrap();
+    let avb_cfg = AvbFooterConfig {
+        partition_name: "boot".to_string(),
+        partition_size: 65536,
+        algorithm: AvbAlgorithmType::Sha256Rsa2048,
+        hash_algorithm: "sha256".to_string(),
+        salt_hex: "01020304".to_string(),
+        rollback_index: 7,
+        rollback_index_location: 0,
+        flags: 0,
+        hash_flags: 0,
+        release_string: Some("avbtool 1.2.0".to_string()),
+        props: Default::default(),
+        raw_extra_descriptors_hex: Vec::new(),
+        original: None,
+    };
+    let signed_boot = append_hash_footer(&raw_boot, &avb_cfg, None).unwrap();
+    let boot_path = tmp.path().join("boot.img");
+    fs::write(&boot_path, &signed_boot).unwrap();
+
+    // 2. amg inspect boot.img --json
+    let inspect_out = Command::new(amg_bin())
+        .args(["inspect", boot_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(inspect_out.status.success());
+    let inspect_json: serde_json::Value = serde_json::from_slice(&inspect_out.stdout).unwrap();
+    assert_eq!(inspect_json["image_type"], "boot");
+    assert_eq!(inspect_json["header_version"], 4);
+    assert_eq!(inspect_json["ramdisk_compression"], "lz4_legacy");
+    assert_eq!(inspect_json["avb"]["signature_valid"], true);
+
+    // 3. amg unpack boot.img -o <out>
+    let out_dir = tmp.path().join("out");
+    let unpack_out = Command::new(amg_bin())
+        .args([
+            "unpack",
+            boot_path.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        unpack_out.status.success(),
+        "unpack stderr: {}",
+        String::from_utf8_lossy(&unpack_out.stderr)
+    );
+    assert!(out_dir.join("amg.json").exists());
+    assert!(out_dir.join("kernel").exists());
+    assert!(out_dir.join("ramdisk/init").exists());
+
+    // 4. Edit ramdisk/init & amg.json cmdline
+    fs::write(
+        out_dir.join("ramdisk/init"),
+        b"#!/system/bin/sh\necho e2e_patched\n",
+    )
+    .unwrap();
+    let mut amg_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("amg.json")).unwrap()).unwrap();
+    amg_json["cmdline"] = serde_json::Value::String("console=ttyS0 amg.e2e=1".to_string());
+    fs::write(
+        out_dir.join("amg.json"),
+        serde_json::to_string_pretty(&amg_json).unwrap(),
+    )
+    .unwrap();
+
+    // 5. amg pack <out> (auto re-signs AVB footer and writes <out>/boot.repacked.img)
+    let pack_out = Command::new(amg_bin())
+        .args(["pack", out_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        pack_out.status.success(),
+        "pack stderr: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    let repacked_path = out_dir.join("boot.repacked.img");
+    assert!(repacked_path.exists());
+
+    // 6. Inspect repacked image and verify AVB signature + cmdline
+    let reinspect_out = Command::new(amg_bin())
+        .args(["inspect", repacked_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(reinspect_out.status.success());
+    let reinspect_json: serde_json::Value = serde_json::from_slice(&reinspect_out.stdout).unwrap();
+    assert_eq!(reinspect_json["cmdline"], "console=ttyS0 amg.e2e=1");
+    assert_eq!(reinspect_json["avb"]["signature_valid"], true);
+
+    // 7. Create vbmeta.img and test `amg avb disable-verity` and `amg avb update`
+    let salt = vec![0xCA, 0xFE];
+    let vbmeta = VbmetaImage {
+        required_libavb_version_major: 1,
+        required_libavb_version_minor: 0,
+        algorithm: AvbAlgorithmType::Sha256Rsa2048,
+        rollback_index: 2,
+        flags: 0,
+        rollback_index_location: 0,
+        release_string: "e2e".to_string(),
+        descriptors: vec![AvbDescriptor::Hash(AvbHashDescriptor {
+            image_size: raw_boot.len() as u64,
+            hash_algorithm: "sha256".to_string(),
+            partition_name: "boot".to_string(),
+            salt: salt.clone(),
+            digest: compute_hash("sha256", &salt, &raw_boot).unwrap(),
+            flags: 0,
+        })],
+        public_key: Vec::new(),
+        public_key_metadata: Vec::new(),
+        hash: Vec::new(),
+        signature: Vec::new(),
+        signature_valid: None,
+        original_size: 0,
+    };
+    let vbmeta_path = tmp.path().join("vbmeta.img");
+    fs::write(&vbmeta_path, vbmeta.build_and_sign(None).unwrap()).unwrap();
+
+    // disable-verity
+    let vb_disabled = tmp.path().join("vbmeta_disabled.img");
+    let dv_out = Command::new(amg_bin())
+        .args([
+            "avb",
+            "disable-verity",
+            vbmeta_path.to_str().unwrap(),
+            "-o",
+            vb_disabled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(dv_out.status.success());
+
+    let dv_inspect = Command::new(amg_bin())
+        .args(["inspect", vb_disabled.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(dv_inspect.status.success());
+    let dv_json: serde_json::Value = serde_json::from_slice(&dv_inspect.stdout).unwrap();
+    assert_eq!(dv_json["flags"], 2);
+    assert_eq!(dv_json["verification_disabled"], true);
+    assert_eq!(dv_json["signature_valid"], true);
+
+    // avb update
+    let vb_updated = tmp.path().join("vbmeta_updated.img");
+    let upd_out = Command::new(amg_bin())
+        .args([
+            "avb",
+            "update",
+            vbmeta_path.to_str().unwrap(),
+            "--image",
+            &format!("boot={}", repacked_path.display()),
+            "-o",
+            vb_updated.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(upd_out.status.success());
+
+    let upd_inspect = Command::new(amg_bin())
+        .args(["inspect", vb_updated.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(upd_inspect.status.success());
+    let upd_json: serde_json::Value = serde_json::from_slice(&upd_inspect.stdout).unwrap();
+    assert_eq!(upd_json["signature_valid"], true);
+    assert_eq!(upd_json["descriptors"][0]["partition_name"], "boot");
+}
+
+#[test]
+fn e2e_vendor_boot_v4_workflow() {
+    let tmp = TempDir::new().unwrap();
+    let vb = VendorBootImage {
+        header_version: 4,
+        page_size: 4096,
+        kernel_addr: 0x0000_8000,
+        ramdisk_addr: 0x0100_0000,
+        tags_addr: 0x0000_0100,
+        dtb_addr: 0x01F0_0000,
+        name: "e2e_v4".to_string(),
+        cmdline: "androidboot.hardware=e2e".to_string(),
+        ramdisks: vec![
+            VendorRamdiskFragment {
+                ramdisk_type: VendorRamdiskType::Platform,
+                name: "platform".to_string(),
+                board_id: [0u32; 16],
+                data: make_sample_ramdisk(CompressionFormat::Gzip),
+            },
+            VendorRamdiskFragment {
+                ramdisk_type: VendorRamdiskType::Dlkm,
+                name: "dlkm".to_string(),
+                board_id: [0u32; 16],
+                data: make_sample_ramdisk(CompressionFormat::Lz4),
+            },
+        ],
+        has_ramdisk_table: true,
+        dtb: b"\xd0\x0d\xfe\xedE2E_DTB".to_vec(),
+        bootconfig: b"androidboot.e2e = \"true\"\n".to_vec(),
+        original_size: 0,
+    };
+
+    let vb_path = tmp.path().join("vendor_boot.img");
+    fs::write(&vb_path, vb.to_bytes().unwrap()).unwrap();
+
+    let out_dir = tmp.path().join("vb_out");
+    let unpack = Command::new(amg_bin())
+        .args([
+            "unpack",
+            vb_path.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(unpack.status.success());
+    assert!(out_dir.join("ramdisk_00_platform/init").exists());
+    assert!(out_dir.join("ramdisk_01_dlkm/init").exists());
+    assert!(out_dir.join("bootconfig").exists());
+    assert!(out_dir.join("dtb").exists());
+
+    let pack = Command::new(amg_bin())
+        .args(["pack", out_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pack.status.success());
+
+    let repacked = out_dir.join("vendor_boot.repacked.img");
+    let inspect = Command::new(amg_bin())
+        .args(["inspect", repacked.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(inspect.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(json["image_type"], "vendor_boot");
+    assert_eq!(json["header_version"], 4);
+    assert_eq!(json["vendor_ramdisks"].as_array().unwrap().len(), 2);
+}
