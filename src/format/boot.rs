@@ -862,11 +862,14 @@ impl BootImage {
     }
 
     /// Re-sign embedded boot v4 `boot_signature` or GKI 2.0 `gki_boot_signature` blobs
-    /// (matching AOSP `certify_bootimg`) when `kernel`/boot payload changed or a custom
-    /// `key_path` is provided.
+    /// (matching AOSP `certify_bootimg`) ONLY when the `kernel` or boot payload actually
+    /// changed so existing descriptor hashes no longer match.
     ///
-    /// Preserves the exact original signature bytes (0-diff) when payloads are unchanged
-    /// and `key_path` is `None`. Returns `Ok(true)` if signatures were re-signed.
+    /// Preserves the exact original signature bytes (0-diff) whenever payloads are unchanged,
+    /// even if `key_path` is supplied for the outer AVB hash footer (since real GKI 2.0
+    /// images use distinct inner GKI and outer AVB signing keys). Use `amg avb certify-boot`
+    /// to explicitly re-sign an unchanged boot image's embedded GKI signatures.
+    /// Returns `Ok(true)` if signatures were re-signed.
     pub fn resign_v4_signatures(&mut self, key_path: Option<&Path>) -> Result<bool> {
         if self.header_version != 4 {
             return Ok(false);
@@ -910,7 +913,7 @@ impl BootImage {
             }
         }
 
-        if !has_known_target || (all_match && key_path.is_none()) {
+        if !has_known_target || all_match {
             return Ok(false);
         }
 
@@ -1562,5 +1565,84 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Regression test for https://github.com/cfig/Android_boot_image_editor/issues/177
+    #[test]
+    fn issue_177_boot_v4_pack_with_outer_key_preserves_distinct_inner_gki_signatures() {
+        use crate::format::avb_keys::{DEFAULT_TESTKEY_RSA2048_PEM, DEFAULT_TESTKEY_RSA4096_PEM};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let inner_key_path = tmp.path().join("inner_gki_rsa4096.pem");
+        let outer_key_path = tmp.path().join("outer_avb_rsa2048.pem");
+        fs::write(&inner_key_path, DEFAULT_TESTKEY_RSA4096_PEM).unwrap();
+        fs::write(&outer_key_path, DEFAULT_TESTKEY_RSA2048_PEM).unwrap();
+
+        let base_boot = BootImage {
+            header_version: 4,
+            page_size: BOOT_V3_PAGE_SIZE,
+            os_version: Some("14.0.0".to_string()),
+            os_patch_level: Some("2025-01".to_string()),
+            cmdline: "console=ttyMSM0".to_string(),
+            name: String::new(),
+            kernel_addr: 0,
+            ramdisk_addr: 0,
+            second_addr: 0,
+            tags_addr: 0,
+            dtb_addr: 0,
+            kernel: vec![0x4Au8; 8192],
+            ramdisk: Vec::new(),
+            second: Vec::new(),
+            recovery_dtbo: Vec::new(),
+            dtb: Vec::new(),
+            boot_signature: Vec::new(),
+            gki_signature: Vec::new(),
+            original_size: 0,
+        };
+
+        // Build inner 16 KiB GKI certificate block signed with RSA-4096 (distinct from outer key).
+        let raw_unsigned = base_boot.to_bytes().unwrap();
+        let certified_raw =
+            certify_boot_v4_image(&raw_unsigned, Some(&inner_key_path), &[], None).unwrap();
+
+        // Attach outer AVB 2.0 hash footer signed with RSA-2048.
+        let outer_cfg = AvbFooterConfig {
+            partition_name: "boot".to_string(),
+            partition_size: 131072,
+            algorithm: AvbAlgorithmType::Sha256Rsa2048,
+            hash_algorithm: "sha256".to_string(),
+            salt_hex: "deadbeef".to_string(),
+            rollback_index: 3,
+            rollback_index_location: 0,
+            flags: 0,
+            hash_flags: 0,
+            release_string: Some("avbtool 1.2.0".to_string()),
+            props: Default::default(),
+            raw_extra_descriptors_hex: Vec::new(),
+            original: None,
+        };
+        let orig_full =
+            append_hash_footer(&certified_raw, &outer_cfg, Some(&outer_key_path)).unwrap();
+
+        // Unpack, leave files untouched, then pack with the outer AVB key.
+        let out_dir = tmp.path().join("out");
+        let parsed = BootImage::parse(&orig_full).unwrap();
+        let mut manifest = parsed.unpack_to("boot", &out_dir).unwrap();
+        manifest.avb = extract_avb_footer_config(&orig_full).unwrap();
+
+        let mut repacked = BootImage::pack_from(&out_dir, &manifest).unwrap();
+        // Passing outer_key_path MUST NOT re-sign the unchanged inner GKI signatures!
+        assert!(!repacked.resign_v4_signatures(Some(&outer_key_path)).unwrap());
+        let repacked_raw = repacked.to_bytes().unwrap();
+        let repacked_full = append_hash_footer(
+            &repacked_raw,
+            manifest.avb.as_ref().unwrap(),
+            Some(&outer_key_path),
+        )
+        .unwrap();
+
+        // Full image (inner RSA-4096 GKI block + outer RSA-2048 AVB footer) must be 0-byte diff!
+        assert_eq!(repacked_full, orig_full);
     }
 }

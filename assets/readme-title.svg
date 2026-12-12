@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="44" viewBox="0 0 560 44">
+  <title>Android Boot Image Editor (amg)</title>
+  <style>
+    text { fill: #24292f; }
+    .accent { fill: #cf222e; }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #f0f6fc; }
+      .accent { fill: #ff7b72; }
+    }
+  </style>
+  <text x="0" y="33" font-family="DejaVu Sans, sans-serif" font-size="30" font-weight="bold"><tspan class="accent">A</tspan>ndroid Boot I<tspan class="accent">m</tspan>a<tspan class="accent">g</tspan>e Editor (amg)</text>
+</svg>

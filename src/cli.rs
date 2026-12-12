@@ -8,12 +8,37 @@ use crate::i18n::Lang;
 /// Default working directory for unpack/pack operations.
 pub const DEFAULT_OUT_DIR: &str = "./out";
 
+const ABOUT_HEADER: &str = concat!(
+    "Android Boot Image Editor (amg) v",
+    env!("CARGO_PKG_VERSION"),
+    " — by cfig"
+);
+
+const AFTER_HELP: &str = concat!(
+    "Build:    ",
+    env!("AMG_BUILD_TIME"),
+    " (",
+    env!("AMG_GIT_HASH"),
+    ")\nHomepage: https://github.com/cfig/Android_boot_image_editor"
+);
+
+const VERSION_INFO: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("AMG_GIT_HASH"),
+    ", built ",
+    env!("AMG_BUILD_TIME"),
+    ")"
+);
+
 #[derive(Debug, Parser)]
 #[command(
     name = "amg",
-    version,
-    about = "Android Boot Image Editor (fast, zero-dependency CLI)",
-    long_about = "Android Boot Image Editor (amg) - inspect, unpack, repack, and sign Android boot, init_boot, vendor_boot, and vbmeta images without external tool dependencies."
+    version = VERSION_INFO,
+    long_version = VERSION_INFO,
+    about = ABOUT_HEADER,
+    long_about = ABOUT_HEADER,
+    after_help = AFTER_HELP
 )]
 pub struct Cli {
     /// Enable verbose debug logging
@@ -74,6 +99,10 @@ pub struct UnpackArgs {
     /// Extract only specific partition(s) from OTA payload.bin / ota.zip (comma-separated or repeatable)
     #[arg(short = 'p', long = "partition", value_delimiter = ',')]
     pub partitions: Vec<String>,
+
+    /// Replace an existing non-empty output directory even if it does not contain a valid amg.json
+    #[arg(short, long)]
+    pub force: bool,
 }
 
 #[derive(Debug, Args)]
@@ -288,11 +317,7 @@ fn localize_zh_cn(cmd: Command) -> Command {
         .action(ArgAction::Version)
         .help("显示版本信息");
 
-    cmd.about("Android 引导镜像编辑器（高性能、零外部依赖 CLI）")
-        .long_about(
-            "Android 引导镜像编辑器 (amg) - 无需外部工具依赖，支持查看、解包、重打包与签名 Android boot、init_boot、vendor_boot 和 vbmeta 镜像。",
-        )
-        .disable_help_flag(true)
+    cmd.disable_help_flag(true)
         .disable_version_flag(true)
         .arg(zh_help_arg)
         .arg(zh_version_arg)
@@ -311,6 +336,9 @@ fn localize_zh_cn(cmd: Command) -> Command {
                 .mut_arg("output", |a| a.help("解包输出目录"))
                 .mut_arg("partitions", |a| {
                     a.help("仅从 OTA payload.bin / ota.zip 中提取指定分区（逗号分隔或重复传入，如 -p boot,init_boot）")
+                })
+                .mut_arg("force", |a| {
+                    a.help("强制覆盖非空输出目录（即使目录中没有合法的 amg.json）")
                 })
         })
         .mut_subcommand("pack", |sub| {
@@ -428,11 +456,17 @@ mod tests {
     #[test]
     fn help_output_matches_language() {
         let en_help = build_command(Lang::En).render_help().to_string();
-        assert!(en_help.contains("Android Boot Image Editor"));
+        assert!(en_help.contains("Android Boot Image Editor (amg) v"));
+        assert!(en_help.contains("by cfig"));
+        assert!(en_help.contains("Build:"));
+        assert!(en_help.contains("Homepage: https://github.com/cfig/Android_boot_image_editor"));
         assert!(en_help.contains("Inspect image metadata"));
 
         let zh_help = build_command(Lang::ZhCn).render_help().to_string();
-        assert!(zh_help.contains("Android 引导镜像编辑器"));
+        assert!(zh_help.contains("Android Boot Image Editor (amg) v"));
+        assert!(zh_help.contains("by cfig"));
+        assert!(zh_help.contains("Build:"));
+        assert!(zh_help.contains("Homepage: https://github.com/cfig/Android_boot_image_editor"));
         assert!(zh_help.contains("查看镜像元信息"));
         assert!(zh_help.contains("显示帮助信息"));
     }

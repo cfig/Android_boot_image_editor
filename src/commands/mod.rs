@@ -613,7 +613,11 @@ fn print_vbmeta_inspect(path: &Path, info: &VbmetaInspectInfo) {
 
 /// Safely clean and recreate the unpack output directory so stale files from
 /// previous runs cannot leak into subsequent `amg pack` invocations.
-fn prepare_clean_output_dir(out_dir: &Path) -> Result<()> {
+///
+/// Refuses to wipe root, current working directory, or home directory even with `force = true`.
+/// When `out_dir` exists and is non-empty, requires a valid `amg.json` manifest unless
+/// `force = true`. Emits an explicit `INFO` log immediately before deleting `out_dir`.
+fn prepare_clean_output_dir(out_dir: &Path, force: bool) -> Result<()> {
     if out_dir.exists() {
         if !out_dir.is_dir() {
             return Err(AmgError::InvalidArgument(format!(
@@ -647,6 +651,19 @@ fn prepare_clean_output_dir(out_dir: &Path) -> Result<()> {
             }
         }
 
+        let is_non_empty = fs::read_dir(out_dir)?.next().is_some();
+        if is_non_empty && !force {
+            if let Err(reason) = AmgManifest::load(out_dir) {
+                return Err(AmgError::InvalidArgument(format!(
+                    "refusing to clear non-empty output directory '{}': missing or invalid {} ({reason}). \
+                     Choose another directory with `-o <DIR>` or pass `-f`/`--force` to replace its contents",
+                    out_dir.display(),
+                    AmgManifest::FILENAME,
+                )));
+            }
+        }
+
+        info!("Removing existing output directory: {}", out_dir.display());
         fs::remove_dir_all(out_dir)?;
     }
 
@@ -721,7 +738,7 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
             .filter(|s| !s.is_empty())
             .unwrap_or("sparse");
 
-        prepare_clean_output_dir(&args.output)?;
+        prepare_clean_output_dir(&args.output, args.force)?;
         let sparse_manifest = unpack_sparse_file(&args.image, source_name, &args.output)?;
         let logical_size =
             u64::from(sparse_manifest.total_blocks) * u64::from(sparse_manifest.block_size);
@@ -743,7 +760,7 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
             .filter(|s| !s.is_empty())
             .unwrap_or("payload");
 
-        prepare_clean_output_dir(&args.output)?;
+        prepare_clean_output_dir(&args.output, args.force)?;
         let payload_manifest =
             unpack_payload_file(&args.image, source_name, &args.output, &args.partitions)?;
         let part_count = payload_manifest.partitions.len();
@@ -780,7 +797,7 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(default_name);
 
-            prepare_clean_output_dir(&args.output)?;
+            prepare_clean_output_dir(&args.output, args.force)?;
             let mut boot_manifest = image.unpack_to(source_name, &args.output)?;
             boot_manifest.avb = avb_cfg;
             if let Some((vb1_cfg, cert_der)) = vb1_extracted {
@@ -836,7 +853,7 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("vendor_boot");
 
-            prepare_clean_output_dir(&args.output)?;
+            prepare_clean_output_dir(&args.output, args.force)?;
             let mut vb_manifest = image.unpack_to(source_name, &args.output)?;
             vb_manifest.avb = avb_cfg;
             let manifest = AmgManifest::VendorBoot(vb_manifest.clone());
@@ -861,7 +878,7 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
                 .unwrap_or("vbmeta");
             let vb_manifest = vb.to_manifest(source_name)?;
 
-            prepare_clean_output_dir(&args.output)?;
+            prepare_clean_output_dir(&args.output, args.force)?;
             let manifest = AmgManifest::Vbmeta(vb_manifest.clone());
             manifest.save(&args.output)?;
 
@@ -887,7 +904,7 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("ramdisk");
 
-            prepare_clean_output_dir(&args.output)?;
+            prepare_clean_output_dir(&args.output, args.force)?;
             let ramdisk_dir = args.output.join("ramdisk");
             let ramdisk_manifest = unpack_ramdisk(&data, &ramdisk_dir)?;
             let raw_manifest = RawRamdiskManifest {
@@ -915,7 +932,7 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("misc");
 
-            prepare_clean_output_dir(&args.output)?;
+            prepare_clean_output_dir(&args.output, args.force)?;
             let misc_manifest = misc.unpack_to(source_name, &args.output)?;
             let manifest = AmgManifest::Misc(misc_manifest);
             manifest.save(&args.output)?;
@@ -938,7 +955,7 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("dtbo");
 
-            prepare_clean_output_dir(&args.output)?;
+            prepare_clean_output_dir(&args.output, args.force)?;
             let mut dtbo_manifest = dtbo.unpack_to(source_name, &args.output)?;
             dtbo_manifest.avb = avb_cfg;
             let manifest = AmgManifest::Dtbo(dtbo_manifest.clone());
@@ -961,7 +978,7 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("dtb");
 
-            prepare_clean_output_dir(&args.output)?;
+            prepare_clean_output_dir(&args.output, args.force)?;
             let entries = unpack_dtb_blob(&data, &args.output, "dtb")?;
             let count = entries.len();
             let dtb_manifest = DtbManifest {
@@ -1568,6 +1585,7 @@ mod tests {
             image: img_path,
             output: out_dir.clone(),
             partitions: Vec::new(),
+            force: false,
         })
         .unwrap();
 
@@ -1727,6 +1745,7 @@ mod tests {
             image: img_path,
             output: out_dir.clone(),
             partitions: Vec::new(),
+            force: false,
         })
         .unwrap();
         assert!(out_dir.join("amg.json").exists());
@@ -1799,6 +1818,7 @@ mod tests {
             image: img_path.clone(),
             output: out_dir.clone(),
             partitions: Vec::new(),
+            force: false,
         })
         .unwrap();
         fs::write(out_dir.join("stale_root.txt"), b"old").unwrap();
@@ -1809,15 +1829,18 @@ mod tests {
             image: img_path,
             output: out_dir.clone(),
             partitions: Vec::new(),
+            force: false,
         })
         .unwrap();
         assert!(!out_dir.join("stale_root.txt").exists());
         assert!(!out_dir.join("ramdisk/stale_ramdisk.txt").exists());
         assert!(out_dir.join("ramdisk/init").exists());
 
-        // Safety guard: must refuse to wipe current working directory
-        let err = prepare_clean_output_dir(Path::new(".")).unwrap_err();
+        // Safety guard: must refuse to wipe current working directory even with force = true
+        let err = prepare_clean_output_dir(Path::new("."), false).unwrap_err();
         assert!(err.to_string().contains("refusing to clean"));
+        let err_force = prepare_clean_output_dir(Path::new("."), true).unwrap_err();
+        assert!(err_force.to_string().contains("refusing to clean"));
     }
 
     #[test]
@@ -1859,6 +1882,7 @@ mod tests {
             image: vb_path,
             output: out_dir.clone(),
             partitions: Vec::new(),
+            force: false,
         })
         .unwrap();
         assert!(out_dir.join("amg.json").exists());
@@ -1908,6 +1932,7 @@ mod tests {
             image: img_path,
             output: out_dir.clone(),
             partitions: Vec::new(),
+            force: false,
         })
         .unwrap();
         assert!(out_dir.join("amg.json").exists());
@@ -1946,6 +1971,7 @@ mod tests {
             image: img_path,
             output: out_dir.clone(),
             partitions: Vec::new(),
+            force: false,
         })
         .unwrap();
         assert!(out_dir.join("amg.json").exists());
@@ -2009,6 +2035,7 @@ mod tests {
             image: sparse_path.clone(),
             output: out_dir.clone(),
             partitions: Vec::new(),
+            force: false,
         })
         .unwrap();
         assert!(out_dir.join("amg.json").exists());

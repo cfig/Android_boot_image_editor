@@ -104,7 +104,10 @@ fn e2e_help_timezone_localization() {
         .unwrap();
     assert!(shanghai.status.success());
     let zh_out = String::from_utf8_lossy(&shanghai.stdout);
-    assert!(zh_out.contains("Android 引导镜像编辑器"));
+    assert!(zh_out.contains("Android Boot Image Editor (amg) v"));
+    assert!(zh_out.contains("by cfig"));
+    assert!(zh_out.contains("Build:"));
+    assert!(zh_out.contains("Homepage: https://github.com/cfig/Android_boot_image_editor"));
     assert!(zh_out.contains("查看镜像元信息"));
 
     for tz in ["Asia/Taipei", "Asia/Singapore", "UTC"] {
@@ -559,4 +562,140 @@ fn e2e_vbmeta_edit_and_avb_verify_helpers() {
         "avb verify repacked vbmeta failed: {}",
         String::from_utf8_lossy(&verify_vb.stderr)
     );
+}
+
+/// Regression test for https://github.com/cfig/Android_boot_image_editor/issues/178
+#[test]
+fn e2e_issue_178_unpack_guards_non_empty_dir_and_logs_deletion() {
+    let tmp = TempDir::new().unwrap();
+
+    let boot = BootImage {
+        header_version: 4,
+        page_size: 4096,
+        os_version: Some("14.0.0".to_string()),
+        os_patch_level: Some("2025-01".to_string()),
+        cmdline: "console=ttyMSM0".to_string(),
+        name: String::new(),
+        kernel_addr: 0,
+        ramdisk_addr: 0,
+        second_addr: 0,
+        tags_addr: 0,
+        dtb_addr: 0,
+        kernel: b"FAKE_KERNEL".to_vec(),
+        ramdisk: make_sample_ramdisk(CompressionFormat::Gzip),
+        second: Vec::new(),
+        recovery_dtbo: Vec::new(),
+        dtb: Vec::new(),
+        boot_signature: Vec::new(),
+        gki_signature: Vec::new(),
+        original_size: 0,
+    };
+    let boot_path = tmp.path().join("boot.img");
+    fs::write(&boot_path, boot.to_bytes().unwrap()).unwrap();
+
+    // 1. Non-empty default ./out without amg.json -> must fail and preserve out/keep.txt.
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let keep_file = out_dir.join("keep.txt");
+    fs::write(&keep_file, b"important user data").unwrap();
+
+    let res_no_manifest = Command::new(amg_bin())
+        .current_dir(tmp.path())
+        .args(["unpack", "boot.img"])
+        .output()
+        .unwrap();
+    assert!(!res_no_manifest.status.success());
+    let stderr1 = String::from_utf8_lossy(&res_no_manifest.stderr);
+    assert!(stderr1.contains("./out"));
+    assert!(stderr1.contains("-o"));
+    assert!(stderr1.contains("-f"));
+    assert!(!stderr1.contains("Removing existing output directory:"));
+    assert_eq!(fs::read(&keep_file).unwrap(), b"important user data");
+
+    // 2. Malformed out/amg.json -> must fail and preserve all files.
+    fs::write(out_dir.join("amg.json"), b"{not valid json").unwrap();
+    let res_bad_json = Command::new(amg_bin())
+        .current_dir(tmp.path())
+        .args(["unpack", "boot.img"])
+        .output()
+        .unwrap();
+    assert!(!res_bad_json.status.success());
+    let stderr2 = String::from_utf8_lossy(&res_bad_json.stderr);
+    assert!(!stderr2.contains("Removing existing output directory:"));
+    assert_eq!(fs::read(&keep_file).unwrap(), b"important user data");
+
+    // 3. Valid JSON that is not a supported AMG manifest -> must fail and preserve all files.
+    fs::write(out_dir.join("amg.json"), br#"{"format":"other_tool"}"#).unwrap();
+    let res_wrong_schema = Command::new(amg_bin())
+        .current_dir(tmp.path())
+        .args(["unpack", "boot.img"])
+        .output()
+        .unwrap();
+    assert!(!res_wrong_schema.status.success());
+    assert_eq!(fs::read(&keep_file).unwrap(), b"important user data");
+
+    // 4. `amg unpack -f boot.img` -> succeeds, logs deletion, replaces contents, writes valid amg.json.
+    let res_force = Command::new(amg_bin())
+        .current_dir(tmp.path())
+        .args(["unpack", "-f", "boot.img"])
+        .output()
+        .unwrap();
+    assert!(
+        res_force.status.success(),
+        "unpack -f failed: {}",
+        String::from_utf8_lossy(&res_force.stderr)
+    );
+    let log_force = format!(
+        "{}{}",
+        String::from_utf8_lossy(&res_force.stdout),
+        String::from_utf8_lossy(&res_force.stderr)
+    );
+    assert!(
+        log_force.contains("Removing existing output directory: ./out"),
+        "expected INFO deletion log, got:\n{log_force}"
+    );
+    assert!(!keep_file.exists());
+    assert!(out_dir.join("amg.json").is_file());
+    assert!(out_dir.join("ramdisk/init").is_file());
+
+    // 5. Re-unpacking into a valid AMG workspace WITHOUT -f succeeds and logs deletion.
+    let res_valid_ws = Command::new(amg_bin())
+        .current_dir(tmp.path())
+        .args(["unpack", "boot.img"])
+        .output()
+        .unwrap();
+    assert!(res_valid_ws.status.success());
+    let log_valid_ws = format!(
+        "{}{}",
+        String::from_utf8_lossy(&res_valid_ws.stdout),
+        String::from_utf8_lossy(&res_valid_ws.stderr)
+    );
+    assert!(log_valid_ws.contains("Removing existing output directory: ./out"));
+
+    // 6. Explicit -o DIR obeys the same rule (empty succeeds; non-empty without amg.json fails unless --force).
+    let custom_dir = tmp.path().join("custom_out");
+    fs::create_dir_all(&custom_dir).unwrap();
+    fs::write(custom_dir.join("foreign.txt"), b"keep me").unwrap();
+    let res_custom_fail = Command::new(amg_bin())
+        .current_dir(tmp.path())
+        .args(["unpack", "boot.img", "-o", custom_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!res_custom_fail.status.success());
+    assert_eq!(fs::read(custom_dir.join("foreign.txt")).unwrap(), b"keep me");
+
+    let res_custom_force = Command::new(amg_bin())
+        .current_dir(tmp.path())
+        .args([
+            "unpack",
+            "--force",
+            "boot.img",
+            "-o",
+            custom_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(res_custom_force.status.success());
+    assert!(!custom_dir.join("foreign.txt").exists());
+    assert!(custom_dir.join("amg.json").is_file());
 }
