@@ -2,8 +2,8 @@ use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use rsa::pkcs1::DecodeRsaPrivateKey;
-use rsa::pkcs8::DecodePrivateKey;
+use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
+use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use rsa::traits::{PublicKeyParts, SignatureScheme};
 use rsa::{BigUint, Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,7 @@ const AVB_DESCRIPTOR_TAG_HASH: u64 = 2;
 const AVB_DESCRIPTOR_TAG_KERNEL_CMDLINE: u64 = 3;
 const AVB_DESCRIPTOR_TAG_CHAIN_PARTITION: u64 = 4;
 
-const AVB_RELEASE_STRING: &str = "amg 0.2.0";
+const AVB_RELEASE_STRING: &str = concat!("amg ", env!("CARGO_PKG_VERSION"));
 
 /// AVB 2.0 signature algorithm types (`AvbAlgorithmType`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +217,125 @@ impl AvbHashDescriptor {
     }
 }
 
+/// Parsed `AvbHashtreeDescriptor` (tag = 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvbHashtreeDescriptor {
+    pub dm_verity_version: u32,
+    pub image_size: u64,
+    pub tree_offset: u64,
+    pub tree_size: u64,
+    pub data_block_size: u32,
+    pub hash_block_size: u32,
+    pub fec_num_roots: u32,
+    pub fec_offset: u64,
+    pub fec_size: u64,
+    pub hash_algorithm: String,
+    pub partition_name: String,
+    pub salt: Vec<u8>,
+    pub root_digest: Vec<u8>,
+    pub flags: u32,
+}
+
+impl AvbHashtreeDescriptor {
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let alg_bytes = self.hash_algorithm.as_bytes();
+        if alg_bytes.len() > 32 {
+            return Err(AmgError::Avb(format!(
+                "hashtree hash_algorithm '{}' exceeds 32 bytes",
+                self.hash_algorithm
+            )));
+        }
+        let part_bytes = self.partition_name.as_bytes();
+        let body_len = 164 + part_bytes.len() + self.salt.len() + self.root_digest.len();
+        let num_bytes_following = align8(body_len);
+        let mut out = vec![0u8; 16 + num_bytes_following];
+
+        write_u64_be(&mut out, 0, AVB_DESCRIPTOR_TAG_HASHTREE);
+        write_u64_be(&mut out, 8, num_bytes_following as u64);
+        write_u32_be(&mut out, 16, self.dm_verity_version);
+        write_u64_be(&mut out, 20, self.image_size);
+        write_u64_be(&mut out, 28, self.tree_offset);
+        write_u64_be(&mut out, 36, self.tree_size);
+        write_u32_be(&mut out, 44, self.data_block_size);
+        write_u32_be(&mut out, 48, self.hash_block_size);
+        write_u32_be(&mut out, 52, self.fec_num_roots);
+        write_u64_be(&mut out, 56, self.fec_offset);
+        write_u64_be(&mut out, 64, self.fec_size);
+        out[72..72 + alg_bytes.len()].copy_from_slice(alg_bytes);
+        write_u32_be(&mut out, 104, part_bytes.len() as u32);
+        write_u32_be(&mut out, 108, self.salt.len() as u32);
+        write_u32_be(&mut out, 112, self.root_digest.len() as u32);
+        write_u32_be(&mut out, 116, self.flags);
+        // bytes 120..180 reserved zeroes
+
+        let mut pos = 180;
+        out[pos..pos + part_bytes.len()].copy_from_slice(part_bytes);
+        pos += part_bytes.len();
+        out[pos..pos + self.salt.len()].copy_from_slice(&self.salt);
+        pos += self.salt.len();
+        out[pos..pos + self.root_digest.len()].copy_from_slice(&self.root_digest);
+
+        Ok(out)
+    }
+}
+
+/// Parsed `AvbKernelCmdlineDescriptor` (tag = 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvbKernelCmdlineDescriptor {
+    pub flags: u32,
+    pub cmdline: String,
+}
+
+impl AvbKernelCmdlineDescriptor {
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let cmd_bytes = self.cmdline.as_bytes();
+        let body_len = 8 + cmd_bytes.len();
+        let num_bytes_following = align8(body_len);
+        let mut out = vec![0u8; 16 + num_bytes_following];
+
+        write_u64_be(&mut out, 0, AVB_DESCRIPTOR_TAG_KERNEL_CMDLINE);
+        write_u64_be(&mut out, 8, num_bytes_following as u64);
+        write_u32_be(&mut out, 16, self.flags);
+        write_u32_be(&mut out, 20, cmd_bytes.len() as u32);
+        out[24..24 + cmd_bytes.len()].copy_from_slice(cmd_bytes);
+
+        Ok(out)
+    }
+}
+
+/// Parsed `AvbChainPartitionDescriptor` (tag = 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvbChainPartitionDescriptor {
+    pub rollback_index_location: u32,
+    pub partition_name: String,
+    pub public_key: Vec<u8>,
+    pub flags: u32,
+}
+
+impl AvbChainPartitionDescriptor {
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let part_bytes = self.partition_name.as_bytes();
+        let body_len = 76 + part_bytes.len() + self.public_key.len();
+        let num_bytes_following = align8(body_len);
+        let mut out = vec![0u8; 16 + num_bytes_following];
+
+        write_u64_be(&mut out, 0, AVB_DESCRIPTOR_TAG_CHAIN_PARTITION);
+        write_u64_be(&mut out, 8, num_bytes_following as u64);
+        write_u32_be(&mut out, 16, self.rollback_index_location);
+        write_u32_be(&mut out, 20, part_bytes.len() as u32);
+        write_u32_be(&mut out, 24, self.public_key.len() as u32);
+        write_u32_be(&mut out, 28, self.flags);
+        // bytes 32..92 reserved zeroes
+
+        let mut pos = 92;
+        out[pos..pos + part_bytes.len()].copy_from_slice(part_bytes);
+        pos += part_bytes.len();
+        out[pos..pos + self.public_key.len()].copy_from_slice(&self.public_key);
+
+        Ok(out)
+    }
+}
+
 /// AVB 2.0 descriptor entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AvbDescriptor {
@@ -226,23 +345,9 @@ pub enum AvbDescriptor {
         value: String,
         raw: Vec<u8>,
     },
-    Hashtree {
-        partition_name: String,
-        hash_algorithm: String,
-        image_size: u64,
-        root_digest: Vec<u8>,
-        raw: Vec<u8>,
-    },
-    KernelCmdline {
-        flags: u32,
-        cmdline: String,
-        raw: Vec<u8>,
-    },
-    ChainPartition {
-        rollback_index_location: u32,
-        partition_name: String,
-        raw: Vec<u8>,
-    },
+    Hashtree(AvbHashtreeDescriptor),
+    KernelCmdline(AvbKernelCmdlineDescriptor),
+    ChainPartition(AvbChainPartitionDescriptor),
     Unknown {
         tag: u64,
         raw: Vec<u8>,
@@ -253,11 +358,10 @@ impl AvbDescriptor {
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         match self {
             Self::Hash(h) => h.to_bytes(),
-            Self::Property { raw, .. }
-            | Self::Hashtree { raw, .. }
-            | Self::KernelCmdline { raw, .. }
-            | Self::ChainPartition { raw, .. }
-            | Self::Unknown { raw, .. } => Ok(raw.clone()),
+            Self::Hashtree(ht) => ht.to_bytes(),
+            Self::KernelCmdline(kc) => kc.to_bytes(),
+            Self::ChainPartition(cp) => cp.to_bytes(),
+            Self::Property { raw, .. } | Self::Unknown { raw, .. } => Ok(raw.clone()),
         }
     }
 }
@@ -405,8 +509,8 @@ pub fn describe_signing_key_match(
         None => identify_signing_key(effective_alg, &pk).display_summary(),
     };
 
-    let matches_original =
-        original_pubkey_sha1.is_none_or(|orig_sha1| orig_sha1.eq_ignore_ascii_case(&new_sha1));
+    let matches_original = algorithm != AvbAlgorithmType::None
+        && original_pubkey_sha1.is_none_or(|orig_sha1| orig_sha1.eq_ignore_ascii_case(&new_sha1));
 
     Ok((new_label, matches_original))
 }
@@ -444,20 +548,44 @@ pub enum VbmetaDescriptorManifest {
     },
     Hashtree {
         partition_name: String,
+        #[serde(default)]
+        dm_verity_version: u32,
         image_size: u64,
+        #[serde(default)]
+        tree_offset: u64,
+        #[serde(default)]
+        tree_size: u64,
+        #[serde(default)]
+        data_block_size: u32,
+        #[serde(default)]
+        hash_block_size: u32,
+        #[serde(default)]
+        fec_num_roots: u32,
+        #[serde(default)]
+        fec_offset: u64,
+        #[serde(default)]
+        fec_size: u64,
         hash_algorithm: String,
+        #[serde(default)]
+        salt_hex: String,
         root_digest_hex: String,
-        raw_hex: String,
+        #[serde(default)]
+        flags: u32,
     },
     ChainPartition {
         partition_name: String,
         rollback_index_location: u32,
-        raw_hex: String,
+        #[serde(default)]
+        flags: u32,
+        #[serde(default)]
+        public_key_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_key_file: Option<String>,
     },
     KernelCmdline {
+        #[serde(default)]
         flags: u32,
         cmdline: String,
-        raw_hex: String,
     },
     Unknown {
         tag: u64,
@@ -870,36 +998,24 @@ impl VbmetaImage {
                     digest: hex::encode(&h.digest),
                     flags: h.flags,
                 },
-                AvbDescriptor::Hashtree {
-                    partition_name,
-                    hash_algorithm,
-                    image_size,
-                    root_digest,
-                    ..
-                } => AvbDescriptorInspectInfo::Hashtree {
-                    partition_name: partition_name.clone(),
-                    image_size: *image_size,
-                    hash_algorithm: hash_algorithm.clone(),
-                    root_digest: hex::encode(root_digest),
+                AvbDescriptor::Hashtree(ht) => AvbDescriptorInspectInfo::Hashtree {
+                    partition_name: ht.partition_name.clone(),
+                    image_size: ht.image_size,
+                    hash_algorithm: ht.hash_algorithm.clone(),
+                    root_digest: hex::encode(&ht.root_digest),
                 },
-                AvbDescriptor::ChainPartition {
-                    rollback_index_location,
-                    partition_name,
-                    ..
-                } => AvbDescriptorInspectInfo::ChainPartition {
-                    partition_name: partition_name.clone(),
-                    rollback_index_location: *rollback_index_location,
+                AvbDescriptor::ChainPartition(cp) => AvbDescriptorInspectInfo::ChainPartition {
+                    partition_name: cp.partition_name.clone(),
+                    rollback_index_location: cp.rollback_index_location,
                 },
                 AvbDescriptor::Property { key, value, .. } => AvbDescriptorInspectInfo::Property {
                     key: key.clone(),
                     value: value.clone(),
                 },
-                AvbDescriptor::KernelCmdline { flags, cmdline, .. } => {
-                    AvbDescriptorInspectInfo::KernelCmdline {
-                        flags: *flags,
-                        cmdline: cmdline.clone(),
-                    }
-                }
+                AvbDescriptor::KernelCmdline(kc) => AvbDescriptorInspectInfo::KernelCmdline {
+                    flags: kc.flags,
+                    cmdline: kc.cmdline.clone(),
+                },
                 AvbDescriptor::Unknown { tag, raw } => AvbDescriptorInspectInfo::Unknown {
                     tag: *tag,
                     size: raw.len(),
@@ -947,36 +1063,32 @@ impl VbmetaImage {
                     key: key.clone(),
                     value: value.clone(),
                 },
-                AvbDescriptor::Hashtree {
-                    partition_name,
-                    hash_algorithm,
-                    image_size,
-                    root_digest,
-                    raw,
-                } => VbmetaDescriptorManifest::Hashtree {
-                    partition_name: partition_name.clone(),
-                    image_size: *image_size,
-                    hash_algorithm: hash_algorithm.clone(),
-                    root_digest_hex: hex::encode(root_digest),
-                    raw_hex: hex::encode(raw),
+                AvbDescriptor::Hashtree(ht) => VbmetaDescriptorManifest::Hashtree {
+                    partition_name: ht.partition_name.clone(),
+                    dm_verity_version: ht.dm_verity_version,
+                    image_size: ht.image_size,
+                    tree_offset: ht.tree_offset,
+                    tree_size: ht.tree_size,
+                    data_block_size: ht.data_block_size,
+                    hash_block_size: ht.hash_block_size,
+                    fec_num_roots: ht.fec_num_roots,
+                    fec_offset: ht.fec_offset,
+                    fec_size: ht.fec_size,
+                    hash_algorithm: ht.hash_algorithm.clone(),
+                    salt_hex: hex::encode(&ht.salt),
+                    root_digest_hex: hex::encode(&ht.root_digest),
+                    flags: ht.flags,
                 },
-                AvbDescriptor::ChainPartition {
-                    rollback_index_location,
-                    partition_name,
-                    raw,
-                } => VbmetaDescriptorManifest::ChainPartition {
-                    partition_name: partition_name.clone(),
-                    rollback_index_location: *rollback_index_location,
-                    raw_hex: hex::encode(raw),
+                AvbDescriptor::ChainPartition(cp) => VbmetaDescriptorManifest::ChainPartition {
+                    partition_name: cp.partition_name.clone(),
+                    rollback_index_location: cp.rollback_index_location,
+                    flags: cp.flags,
+                    public_key_hex: hex::encode(&cp.public_key),
+                    public_key_file: None,
                 },
-                AvbDescriptor::KernelCmdline {
-                    flags,
-                    cmdline,
-                    raw,
-                } => VbmetaDescriptorManifest::KernelCmdline {
-                    flags: *flags,
-                    cmdline: cmdline.clone(),
-                    raw_hex: hex::encode(raw),
+                AvbDescriptor::KernelCmdline(kc) => VbmetaDescriptorManifest::KernelCmdline {
+                    flags: kc.flags,
+                    cmdline: kc.cmdline.clone(),
                 },
                 AvbDescriptor::Unknown { tag, raw } => VbmetaDescriptorManifest::Unknown {
                     tag: *tag,
@@ -1007,6 +1119,12 @@ impl VbmetaImage {
 
     /// Reconstruct a `VbmetaImage` from an unpacked `VbmetaManifest` (`amg.json`).
     pub fn from_manifest(m: &VbmetaManifest) -> Result<Self> {
+        Self::from_manifest_in_dir(m, None)
+    }
+
+    /// Reconstruct a `VbmetaImage` from an unpacked `VbmetaManifest` (`amg.json`),
+    /// resolving any `public_key_file` paths relative to `base_dir`.
+    pub fn from_manifest_in_dir(m: &VbmetaManifest, base_dir: Option<&Path>) -> Result<Self> {
         let mut descriptors = Vec::with_capacity(m.descriptors.len());
         for d in &m.descriptors {
             match d {
@@ -1039,10 +1157,76 @@ impl VbmetaImage {
                         raw,
                     });
                 }
-                VbmetaDescriptorManifest::Hashtree { raw_hex, .. }
-                | VbmetaDescriptorManifest::ChainPartition { raw_hex, .. }
-                | VbmetaDescriptorManifest::KernelCmdline { raw_hex, .. }
-                | VbmetaDescriptorManifest::Unknown { raw_hex, .. } => {
+                VbmetaDescriptorManifest::Hashtree {
+                    partition_name,
+                    dm_verity_version,
+                    image_size,
+                    tree_offset,
+                    tree_size,
+                    data_block_size,
+                    hash_block_size,
+                    fec_num_roots,
+                    fec_offset,
+                    fec_size,
+                    hash_algorithm,
+                    salt_hex,
+                    root_digest_hex,
+                    flags,
+                } => {
+                    let salt = hex::decode(salt_hex)
+                        .map_err(|e| AmgError::Avb(format!("invalid hashtree salt_hex: {e}")))?;
+                    let root_digest = hex::decode(root_digest_hex).map_err(|e| {
+                        AmgError::Avb(format!("invalid hashtree root_digest_hex: {e}"))
+                    })?;
+                    descriptors.push(AvbDescriptor::Hashtree(AvbHashtreeDescriptor {
+                        dm_verity_version: *dm_verity_version,
+                        image_size: *image_size,
+                        tree_offset: *tree_offset,
+                        tree_size: *tree_size,
+                        data_block_size: *data_block_size,
+                        hash_block_size: *hash_block_size,
+                        fec_num_roots: *fec_num_roots,
+                        fec_offset: *fec_offset,
+                        fec_size: *fec_size,
+                        hash_algorithm: hash_algorithm.clone(),
+                        partition_name: partition_name.clone(),
+                        salt,
+                        root_digest,
+                        flags: *flags,
+                    }));
+                }
+                VbmetaDescriptorManifest::ChainPartition {
+                    partition_name,
+                    rollback_index_location,
+                    flags,
+                    public_key_hex,
+                    public_key_file,
+                } => {
+                    let public_key = if let Some(pk_file) = public_key_file {
+                        let resolved = match base_dir {
+                            Some(dir) if !Path::new(pk_file).is_absolute() => dir.join(pk_file),
+                            _ => Path::new(pk_file).to_path_buf(),
+                        };
+                        load_avb_public_key_from_path(&resolved)?
+                    } else {
+                        hex::decode(public_key_hex).map_err(|e| {
+                            AmgError::Avb(format!("invalid chain public_key_hex: {e}"))
+                        })?
+                    };
+                    descriptors.push(AvbDescriptor::ChainPartition(AvbChainPartitionDescriptor {
+                        rollback_index_location: *rollback_index_location,
+                        partition_name: partition_name.clone(),
+                        public_key,
+                        flags: *flags,
+                    }));
+                }
+                VbmetaDescriptorManifest::KernelCmdline { flags, cmdline } => {
+                    descriptors.push(AvbDescriptor::KernelCmdline(AvbKernelCmdlineDescriptor {
+                        flags: *flags,
+                        cmdline: cmdline.clone(),
+                    }));
+                }
+                VbmetaDescriptorManifest::Unknown { raw_hex, .. } => {
                     let raw = hex::decode(raw_hex)
                         .map_err(|e| AmgError::Avb(format!("invalid descriptor raw_hex: {e}")))?;
                     descriptors.extend(parse_descriptors(&raw)?);
@@ -1288,7 +1472,8 @@ pub fn disable_verity(vbmeta_bytes: &[u8], key_path: Option<&Path>) -> Result<Ve
     Ok(signed)
 }
 
-/// Update `AvbHashDescriptor` entries in `vbmeta.img` from modified partition images and re-sign.
+/// Update `AvbHashDescriptor` and `AvbChainPartitionDescriptor` entries in `vbmeta.img`
+/// from modified partition images and re-sign.
 pub fn update_vbmeta_hashes(
     vbmeta_bytes: &[u8],
     updates: &[(String, Vec<u8>)],
@@ -1298,26 +1483,34 @@ pub fn update_vbmeta_hashes(
 
     for (part_name, img_bytes) in updates {
         // If the partition image itself has an AVB footer, hash only the original payload.
-        let payload: &[u8] = match AvbFooter::parse_from_image(img_bytes) {
-            Some(Ok(footer)) if (footer.original_image_size as usize) <= img_bytes.len() => {
-                &img_bytes[..footer.original_image_size as usize]
-            }
-            _ => img_bytes.as_slice(),
+        let footer_opt = match AvbFooter::parse_from_image(img_bytes) {
+            Some(Ok(f)) if (f.original_image_size as usize) <= img_bytes.len() => Some(f),
+            _ => None,
+        };
+        let payload: &[u8] = match &footer_opt {
+            Some(footer) => &img_bytes[..footer.original_image_size as usize],
+            None => img_bytes.as_slice(),
         };
 
         let mut matched = false;
         for desc in &mut vb.descriptors {
-            if let AvbDescriptor::Hash(h) = desc {
-                if &h.partition_name == part_name {
+            match desc {
+                AvbDescriptor::Hash(h) if &h.partition_name == part_name => {
                     h.image_size = payload.len() as u64;
                     h.digest = compute_hash(&h.hash_algorithm, &h.salt, payload)?;
                     matched = true;
                 }
+                AvbDescriptor::ChainPartition(cp) if &cp.partition_name == part_name => {
+                    let chained_pk = extract_public_key_from_bytes(img_bytes)?;
+                    cp.public_key = chained_pk;
+                    matched = true;
+                }
+                _ => {}
             }
         }
         if !matched {
             return Err(AmgError::Avb(format!(
-                "partition '{part_name}' not found in vbmeta hash descriptors"
+                "partition '{part_name}' not found in vbmeta hash or chain descriptors"
             )));
         }
     }
@@ -1327,6 +1520,455 @@ pub fn update_vbmeta_hashes(
         signed.resize(vbmeta_bytes.len(), 0);
     }
     Ok(signed)
+}
+
+/// Extract an AOSP `AvbRSAPublicKeyHeader` binary from raw bytes representing:
+/// - a PEM RSA private key (PKCS#8 or PKCS#1),
+/// - a PEM RSA public key (SPKI or PKCS#1),
+/// - a standalone `vbmeta.img`,
+/// - a partition image with an `AvbFooter`, or
+/// - an already-encoded `.avbpubkey` binary.
+pub fn extract_public_key_from_bytes(data: &[u8]) -> Result<Vec<u8>> {
+    if let Ok(text) = std::str::from_utf8(data) {
+        if text.contains("-----BEGIN") {
+            if let Ok(priv_key) = load_private_key_pem(text) {
+                return encode_avb_public_key(&priv_key.to_public_key());
+            }
+            if let Ok(pub_key) = RsaPublicKey::from_public_key_pem(text)
+                .or_else(|_| RsaPublicKey::from_pkcs1_pem(text))
+            {
+                return encode_avb_public_key(&pub_key);
+            }
+            return Err(AmgError::Avb(
+                "failed to parse RSA PEM private or public key".to_string(),
+            ));
+        }
+    }
+
+    if data.len() >= 4 && &data[0..4] == AVB_MAGIC {
+        let vb = VbmetaImage::parse(data)?;
+        if vb.public_key.is_empty() {
+            return Err(AmgError::Avb(
+                "vbmeta image is unsigned and contains no public key".to_string(),
+            ));
+        }
+        return Ok(vb.public_key);
+    }
+
+    if let Some(footer_res) = AvbFooter::parse_from_image(data) {
+        let footer = footer_res?;
+        let start = footer.vbmeta_offset as usize;
+        let end = start + footer.vbmeta_size as usize;
+        let vb = VbmetaImage::parse(&data[start..end])?;
+        if vb.public_key.is_empty() {
+            return Err(AmgError::Avb(
+                "image AVB footer vbmeta is unsigned and contains no public key".to_string(),
+            ));
+        }
+        return Ok(vb.public_key);
+    }
+
+    if decode_avb_public_key(data).is_some() {
+        return Ok(data.to_vec());
+    }
+
+    Err(AmgError::Avb(
+        "input is not a valid RSA PEM key, vbmeta.img, AVB-signed image, or .avbpubkey".to_string(),
+    ))
+}
+
+/// Load an AOSP `AvbRSAPublicKeyHeader` binary from `path`.
+pub fn load_avb_public_key_from_path(path: &Path) -> Result<Vec<u8>> {
+    let bytes = fs::read(path).map_err(|e| {
+        AmgError::InvalidArgument(format!("failed to read key file {}: {e}", path.display()))
+    })?;
+    extract_public_key_from_bytes(&bytes)
+}
+
+/// Strip the trailing AVB footer and vbmeta padding from a partition image, returning
+/// only the original payload (`0..footer.original_image_size`).
+pub fn erase_avb_footer(image_data: &[u8]) -> Result<Vec<u8>> {
+    let Some(footer_res) = AvbFooter::parse_from_image(image_data) else {
+        return Err(AmgError::Avb(
+            "image does not contain an AVB footer".to_string(),
+        ));
+    };
+    let footer = footer_res?;
+    let orig_len = footer.original_image_size as usize;
+    if orig_len > image_data.len() {
+        return Err(AmgError::Avb(format!(
+            "AVB footer original_image_size ({orig_len}) exceeds file size ({})",
+            image_data.len()
+        )));
+    }
+    Ok(image_data[..orig_len].to_vec())
+}
+
+/// Per-partition verification result reported by `amg avb verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AvbVerifyPartitionResult {
+    pub partition_name: String,
+    pub descriptor_type: &'static str,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// Structured report produced by `amg avb verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AvbVerifyReport {
+    pub target: String,
+    pub mode: &'static str,
+    pub algorithm: &'static str,
+    pub signing_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_key_sha1: Option<String>,
+    pub signature_ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_key_matched: Option<bool>,
+    pub partitions: Vec<AvbVerifyPartitionResult>,
+    pub verified: bool,
+    pub errors: Vec<String>,
+}
+
+/// Verify an AVB 2.0 `vbmeta.img` or a partition image with an `AvbFooter`.
+///
+/// - Checks RSA signature integrity against the embedded public key (and against `expected_key_path`
+///   if supplied).
+/// - For footer-signed partition images, recomputes and verifies the `AvbHashDescriptor` digest
+///   against the payload bytes.
+/// - For standalone `vbmeta.img`, verifies any partition images supplied in `partition_images`
+///   (or auto-discovered in `image_path`'s parent directory when `follow_chain` is true) against
+///   both `Hash` and `ChainPartition` descriptors.
+pub fn verify_avb_image(
+    image_path: &Path,
+    expected_key_path: Option<&Path>,
+    partition_images: &[(String, std::path::PathBuf)],
+    follow_chain: bool,
+) -> Result<AvbVerifyReport> {
+    let data = fs::read(image_path)?;
+    let expected_pk = match expected_key_path {
+        Some(p) => Some(load_avb_public_key_from_path(p)?),
+        None => None,
+    };
+
+    if data.len() >= 4 && &data[0..4] == AVB_MAGIC {
+        let vb = VbmetaImage::parse(&data)?;
+        verify_standalone_vbmeta(
+            image_path,
+            &vb,
+            expected_pk.as_deref(),
+            partition_images,
+            follow_chain,
+        )
+    } else if let Some(footer_res) = AvbFooter::parse_from_image(&data) {
+        let footer = footer_res?;
+        verify_footer_image(image_path, &data, &footer, expected_pk.as_deref())
+    } else {
+        Err(AmgError::Avb(format!(
+            "{} is neither a standalone vbmeta.img nor an image with an AVB footer",
+            image_path.display()
+        )))
+    }
+}
+
+fn verify_footer_image(
+    image_path: &Path,
+    data: &[u8],
+    footer: &AvbFooter,
+    expected_pk: Option<&[u8]>,
+) -> Result<AvbVerifyReport> {
+    let start = footer.vbmeta_offset as usize;
+    let end = start + footer.vbmeta_size as usize;
+    let vb = VbmetaImage::parse(&data[start..end])?;
+
+    let mut errors = Vec::new();
+    let key_info = identify_signing_key(vb.algorithm, &vb.public_key);
+    let signature_ok = match vb.signature_valid {
+        Some(true) => true,
+        Some(false) => {
+            errors.push("embedded VBMeta RSA signature verification failed".to_string());
+            false
+        }
+        None => vb.algorithm == AvbAlgorithmType::None,
+    };
+
+    let expected_key_matched = expected_pk.map(|exp| {
+        let m = vb.public_key.as_slice() == exp;
+        if !m {
+            errors.push("embedded public key does not match --key".to_string());
+        }
+        m
+    });
+
+    let orig_len = footer.original_image_size as usize;
+    let mut partitions = Vec::new();
+    if orig_len > data.len() {
+        errors.push(format!(
+            "AVB footer original_image_size ({orig_len}) exceeds file size ({})",
+            data.len()
+        ));
+    } else {
+        let payload = &data[..orig_len];
+        for desc in &vb.descriptors {
+            if let AvbDescriptor::Hash(h) = desc {
+                let mut ok = true;
+                let mut details = Vec::new();
+                if h.image_size != footer.original_image_size {
+                    ok = false;
+                    details.push(format!(
+                        "size mismatch: descriptor={} footer={}",
+                        h.image_size, footer.original_image_size
+                    ));
+                }
+                match compute_hash(&h.hash_algorithm, &h.salt, payload) {
+                    Ok(actual) if actual == h.digest => {
+                        details.push(format!(
+                            "{} digest matched ({} bytes)",
+                            h.hash_algorithm,
+                            payload.len()
+                        ));
+                    }
+                    Ok(actual) => {
+                        ok = false;
+                        details.push(format!(
+                            "{} digest mismatch: expected {}, got {}",
+                            h.hash_algorithm,
+                            hex::encode(&h.digest),
+                            hex::encode(&actual)
+                        ));
+                    }
+                    Err(e) => {
+                        ok = false;
+                        details.push(format!("hash error: {e}"));
+                    }
+                }
+                if !ok {
+                    errors.push(format!(
+                        "partition '{}': {}",
+                        h.partition_name,
+                        details.join("; ")
+                    ));
+                }
+                partitions.push(AvbVerifyPartitionResult {
+                    partition_name: h.partition_name.clone(),
+                    descriptor_type: "hash",
+                    ok,
+                    detail: details.join("; "),
+                });
+            }
+        }
+    }
+
+    let verified = errors.is_empty();
+    Ok(AvbVerifyReport {
+        target: image_path.display().to_string(),
+        mode: "footer",
+        algorithm: vb.algorithm.as_str(),
+        signing_key: key_info.label,
+        public_key_sha1: key_info.sha1,
+        signature_ok,
+        expected_key_matched,
+        partitions,
+        verified,
+        errors,
+    })
+}
+
+fn verify_standalone_vbmeta(
+    image_path: &Path,
+    vb: &VbmetaImage,
+    expected_pk: Option<&[u8]>,
+    partition_images: &[(String, std::path::PathBuf)],
+    follow_chain: bool,
+) -> Result<AvbVerifyReport> {
+    let mut errors = Vec::new();
+    let key_info = identify_signing_key(vb.algorithm, &vb.public_key);
+    let signature_ok = match vb.signature_valid {
+        Some(true) => true,
+        Some(false) => {
+            errors.push("VBMeta RSA signature verification failed".to_string());
+            false
+        }
+        None => vb.algorithm == AvbAlgorithmType::None,
+    };
+
+    let expected_key_matched = expected_pk.map(|exp| {
+        let m = vb.public_key.as_slice() == exp;
+        if !m {
+            errors.push("VBMeta public key does not match --key".to_string());
+        }
+        m
+    });
+
+    let parent_dir = image_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let resolve_part_path = |part_name: &str| -> Option<std::path::PathBuf> {
+        if let Some((_, p)) = partition_images.iter().find(|(n, _)| n == part_name) {
+            return Some(p.clone());
+        }
+        if follow_chain {
+            let candidate = match parent_dir {
+                Some(d) => d.join(format!("{part_name}.img")),
+                None => std::path::PathBuf::from(format!("{part_name}.img")),
+            };
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    };
+
+    let mut partitions = Vec::new();
+
+    for desc in &vb.descriptors {
+        match desc {
+            AvbDescriptor::Hash(h) => {
+                let Some(part_path) = resolve_part_path(&h.partition_name) else {
+                    continue;
+                };
+                let part_bytes = fs::read(&part_path)?;
+                let payload: &[u8] = match AvbFooter::parse_from_image(&part_bytes) {
+                    Some(Ok(f)) if (f.original_image_size as usize) <= part_bytes.len() => {
+                        &part_bytes[..f.original_image_size as usize]
+                    }
+                    _ => part_bytes.as_slice(),
+                };
+                let mut ok = true;
+                let mut details = Vec::new();
+                if payload.len() as u64 != h.image_size {
+                    ok = false;
+                    details.push(format!(
+                        "size mismatch: descriptor={} actual={}",
+                        h.image_size,
+                        payload.len()
+                    ));
+                }
+                match compute_hash(&h.hash_algorithm, &h.salt, payload) {
+                    Ok(actual) if actual == h.digest => {
+                        details.push(format!(
+                            "{} digest matched ({})",
+                            h.hash_algorithm,
+                            part_path.display()
+                        ));
+                    }
+                    Ok(actual) => {
+                        ok = false;
+                        details.push(format!(
+                            "{} digest mismatch: expected {}, got {}",
+                            h.hash_algorithm,
+                            hex::encode(&h.digest),
+                            hex::encode(&actual)
+                        ));
+                    }
+                    Err(e) => {
+                        ok = false;
+                        details.push(format!("hash error: {e}"));
+                    }
+                }
+                if !ok {
+                    errors.push(format!(
+                        "partition '{}': {}",
+                        h.partition_name,
+                        details.join("; ")
+                    ));
+                }
+                partitions.push(AvbVerifyPartitionResult {
+                    partition_name: h.partition_name.clone(),
+                    descriptor_type: "hash",
+                    ok,
+                    detail: details.join("; "),
+                });
+            }
+            AvbDescriptor::ChainPartition(cp) => {
+                let Some(part_path) = resolve_part_path(&cp.partition_name) else {
+                    continue;
+                };
+                let chain_bytes = fs::read(&part_path)?;
+                let mut ok = true;
+                let mut details = Vec::new();
+
+                let chained_vb = if chain_bytes.len() >= 4 && &chain_bytes[0..4] == AVB_MAGIC {
+                    VbmetaImage::parse(&chain_bytes)
+                } else if let Some(footer_res) = AvbFooter::parse_from_image(&chain_bytes) {
+                    let footer = footer_res?;
+                    let start = footer.vbmeta_offset as usize;
+                    let end = start + footer.vbmeta_size as usize;
+                    // Also verify the footer's own payload hash
+                    let sub_report =
+                        verify_footer_image(&part_path, &chain_bytes, &footer, Some(&cp.public_key))?;
+                    if !sub_report.verified {
+                        ok = false;
+                        details.extend(sub_report.errors);
+                    }
+                    VbmetaImage::parse(&chain_bytes[start..end])
+                } else {
+                    Err(AmgError::Avb(format!(
+                        "{} has neither vbmeta header nor AVB footer",
+                        part_path.display()
+                    )))
+                };
+
+                match chained_vb {
+                    Ok(cvb) => {
+                        if cvb.public_key != cp.public_key {
+                            ok = false;
+                            details.push("chained partition public key mismatch".to_string());
+                        }
+                        if cvb.signature_valid == Some(false) {
+                            ok = false;
+                            details.push("chained partition RSA signature invalid".to_string());
+                        }
+                        if ok {
+                            details.push(format!(
+                                "chain key & signature verified ({})",
+                                part_path.display()
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        ok = false;
+                        details.push(format!("failed to parse chained vbmeta: {e}"));
+                    }
+                }
+                if !ok {
+                    errors.push(format!(
+                        "chain partition '{}': {}",
+                        cp.partition_name,
+                        details.join("; ")
+                    ));
+                }
+                partitions.push(AvbVerifyPartitionResult {
+                    partition_name: cp.partition_name.clone(),
+                    descriptor_type: "chain_partition",
+                    ok,
+                    detail: details.join("; "),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    // Warn/error if user explicitly passed --image <part>=<path> for a partition not present in vbmeta.
+    for (part_name, _) in partition_images {
+        if !partitions.iter().any(|p| &p.partition_name == part_name) {
+            errors.push(format!(
+                "partition '{part_name}' specified via --image was not found in vbmeta descriptors"
+            ));
+        }
+    }
+
+    let verified = errors.is_empty();
+    Ok(AvbVerifyReport {
+        target: image_path.display().to_string(),
+        mode: "vbmeta",
+        algorithm: vb.algorithm.as_str(),
+        signing_key: key_info.label,
+        public_key_sha1: key_info.sha1,
+        signature_ok,
+        expected_key_matched,
+        partitions,
+        verified,
+        errors,
+    })
 }
 
 /// Compute `HASH(salt || payload)` for `sha1`, `sha256`, or `sha512`.
@@ -1592,30 +2234,51 @@ fn parse_hashtree_descriptor(raw: &[u8]) -> AvbDescriptor {
             raw: raw.to_vec(),
         };
     }
-    let image_size = read_u64_be(raw, 24);
-    let hash_algorithm = read_cstr(&raw[68..100]);
-    let part_len = read_u32_be(raw, 100) as usize;
-    let salt_len = read_u32_be(raw, 104) as usize;
-    let root_digest_len = read_u32_be(raw, 108) as usize;
+    let dm_verity_version = read_u32_be(raw, 16);
+    let image_size = read_u64_be(raw, 20);
+    let tree_offset = read_u64_be(raw, 28);
+    let tree_size = read_u64_be(raw, 36);
+    let data_block_size = read_u32_be(raw, 44);
+    let hash_block_size = read_u32_be(raw, 48);
+    let fec_num_roots = read_u32_be(raw, 52);
+    let fec_offset = read_u64_be(raw, 56);
+    let fec_size = read_u64_be(raw, 64);
+    let hash_algorithm = read_cstr(&raw[72..104]);
+    let part_len = read_u32_be(raw, 104) as usize;
+    let salt_len = read_u32_be(raw, 108) as usize;
+    let root_digest_len = read_u32_be(raw, 112) as usize;
+    let flags = read_u32_be(raw, 116);
 
     let part_start = 180;
-    let partition_name = raw
-        .get(part_start..part_start + part_len)
-        .map(|b| String::from_utf8_lossy(b).into_owned())
-        .unwrap_or_default();
-    let digest_start = part_start + part_len + salt_len;
-    let root_digest = raw
-        .get(digest_start..digest_start + root_digest_len)
-        .map(|b| b.to_vec())
-        .unwrap_or_default();
-
-    AvbDescriptor::Hashtree {
-        partition_name,
-        hash_algorithm,
-        image_size,
-        root_digest,
-        raw: raw.to_vec(),
+    let salt_start = part_start + part_len;
+    let digest_start = salt_start + salt_len;
+    if digest_start + root_digest_len > raw.len() {
+        return AvbDescriptor::Unknown {
+            tag: AVB_DESCRIPTOR_TAG_HASHTREE,
+            raw: raw.to_vec(),
+        };
     }
+
+    let partition_name = String::from_utf8_lossy(&raw[part_start..salt_start]).into_owned();
+    let salt = raw[salt_start..digest_start].to_vec();
+    let root_digest = raw[digest_start..digest_start + root_digest_len].to_vec();
+
+    AvbDescriptor::Hashtree(AvbHashtreeDescriptor {
+        dm_verity_version,
+        image_size,
+        tree_offset,
+        tree_size,
+        data_block_size,
+        hash_block_size,
+        fec_num_roots,
+        fec_offset,
+        fec_size,
+        hash_algorithm,
+        partition_name,
+        salt,
+        root_digest,
+        flags,
+    })
 }
 
 fn parse_cmdline_descriptor(raw: &[u8]) -> AvbDescriptor {
@@ -1627,15 +2290,14 @@ fn parse_cmdline_descriptor(raw: &[u8]) -> AvbDescriptor {
     }
     let flags = read_u32_be(raw, 16);
     let len = read_u32_be(raw, 20) as usize;
-    let cmdline = raw
-        .get(24..24 + len)
-        .map(|b| String::from_utf8_lossy(b).into_owned())
-        .unwrap_or_default();
-    AvbDescriptor::KernelCmdline {
-        flags,
-        cmdline,
-        raw: raw.to_vec(),
-    }
+    let Some(cmd_slice) = raw.get(24..24 + len) else {
+        return AvbDescriptor::Unknown {
+            tag: AVB_DESCRIPTOR_TAG_KERNEL_CMDLINE,
+            raw: raw.to_vec(),
+        };
+    };
+    let cmdline = String::from_utf8_lossy(cmd_slice).into_owned();
+    AvbDescriptor::KernelCmdline(AvbKernelCmdlineDescriptor { flags, cmdline })
 }
 
 fn parse_chain_descriptor(raw: &[u8]) -> AvbDescriptor {
@@ -1647,15 +2309,24 @@ fn parse_chain_descriptor(raw: &[u8]) -> AvbDescriptor {
     }
     let rollback_index_location = read_u32_be(raw, 16);
     let part_len = read_u32_be(raw, 20) as usize;
-    let partition_name = raw
-        .get(92..92 + part_len)
-        .map(|b| String::from_utf8_lossy(b).into_owned())
-        .unwrap_or_default();
-    AvbDescriptor::ChainPartition {
+    let pk_len = read_u32_be(raw, 24) as usize;
+    let flags = read_u32_be(raw, 28);
+
+    let pk_start = 92 + part_len;
+    if pk_start + pk_len > raw.len() {
+        return AvbDescriptor::Unknown {
+            tag: AVB_DESCRIPTOR_TAG_CHAIN_PARTITION,
+            raw: raw.to_vec(),
+        };
+    }
+    let partition_name = String::from_utf8_lossy(&raw[92..pk_start]).into_owned();
+    let public_key = raw[pk_start..pk_start + pk_len].to_vec();
+    AvbDescriptor::ChainPartition(AvbChainPartitionDescriptor {
         rollback_index_location,
         partition_name,
-        raw: raw.to_vec(),
-    }
+        public_key,
+        flags,
+    })
 }
 
 #[inline]
@@ -1944,5 +2615,264 @@ mod tests {
         let (desc, matches) = describe_pack_signing_key(&cfg_vendor, None).unwrap();
         assert!(!matches);
         assert!(desc.contains("AOSP testkey_rsa4096"));
+    }
+
+    #[test]
+    fn vbmeta_manifest_edits_all_descriptor_types_roundtrip() {
+        let key2048 = load_private_key_pem(DEFAULT_TESTKEY_RSA2048_PEM).unwrap();
+        let pk2048 = encode_avb_public_key(&key2048.to_public_key()).unwrap();
+        let key4096 = load_private_key_pem(DEFAULT_TESTKEY_RSA4096_PEM).unwrap();
+        let pk4096 = encode_avb_public_key(&key4096.to_public_key()).unwrap();
+
+        let prop_raw = encode_property_descriptor("com.android.build.test", "1").unwrap();
+        let vb = VbmetaImage {
+            required_libavb_version_major: 1,
+            required_libavb_version_minor: 0,
+            algorithm: AvbAlgorithmType::Sha256Rsa2048,
+            rollback_index: 5,
+            flags: 0,
+            rollback_index_location: 0,
+            release_string: "avbtool 1.2.0".to_string(),
+            descriptors: vec![
+                AvbDescriptor::Hash(AvbHashDescriptor {
+                    image_size: 4096,
+                    hash_algorithm: "sha256".to_string(),
+                    partition_name: "boot".to_string(),
+                    salt: vec![0x11, 0x22],
+                    digest: vec![0xAA; 32],
+                    flags: 0,
+                }),
+                AvbDescriptor::Hashtree(AvbHashtreeDescriptor {
+                    dm_verity_version: 1,
+                    image_size: 1024 * 1024,
+                    tree_offset: 1024 * 1024,
+                    tree_size: 16384,
+                    data_block_size: 4096,
+                    hash_block_size: 4096,
+                    fec_num_roots: 2,
+                    fec_offset: 1024 * 1024 + 16384,
+                    fec_size: 8192,
+                    hash_algorithm: "sha256".to_string(),
+                    partition_name: "system".to_string(),
+                    salt: vec![0x33, 0x44],
+                    root_digest: vec![0xBB; 32],
+                    flags: 1,
+                }),
+                AvbDescriptor::ChainPartition(AvbChainPartitionDescriptor {
+                    rollback_index_location: 2,
+                    partition_name: "vbmeta_system".to_string(),
+                    public_key: pk2048.clone(),
+                    flags: 0,
+                }),
+                AvbDescriptor::KernelCmdline(AvbKernelCmdlineDescriptor {
+                    flags: 1,
+                    cmdline: "androidboot.veritymode=enforcing".to_string(),
+                }),
+                AvbDescriptor::Property {
+                    key: "com.android.build.test".to_string(),
+                    value: "1".to_string(),
+                    raw: prop_raw,
+                },
+            ],
+            public_key: Vec::new(),
+            public_key_metadata: Vec::new(),
+            hash: Vec::new(),
+            signature: Vec::new(),
+            signature_valid: None,
+            original_size: 0,
+        };
+
+        let raw_orig = vb.build_and_sign(None).unwrap();
+        let parsed = VbmetaImage::parse(&raw_orig).unwrap();
+        assert_eq!(parsed.signature_valid, Some(true));
+
+        // 1. Unmodified manifest roundtrip must be 0-byte diff.
+        let manifest = parsed.to_manifest("vbmeta.img").unwrap();
+        let json_str = serde_json::to_string_pretty(&manifest).unwrap();
+        let mut edited_manifest: VbmetaManifest = serde_json::from_str(&json_str).unwrap();
+        let repacked_unmodified = VbmetaImage::from_manifest(&edited_manifest)
+            .unwrap()
+            .build_and_sign(None)
+            .unwrap();
+        assert_eq!(repacked_unmodified, raw_orig);
+
+        // 2. Edit Hashtree, ChainPartition, and KernelCmdline in amg.json manifest and repack.
+        for desc in &mut edited_manifest.descriptors {
+            match desc {
+                VbmetaDescriptorManifest::Hashtree {
+                    image_size,
+                    root_digest_hex,
+                    ..
+                } => {
+                    *image_size = 2 * 1024 * 1024;
+                    *root_digest_hex = hex::encode([0xCCu8; 32]);
+                }
+                VbmetaDescriptorManifest::ChainPartition {
+                    rollback_index_location,
+                    public_key_hex,
+                    ..
+                } => {
+                    *rollback_index_location = 7;
+                    *public_key_hex = hex::encode(&pk4096);
+                }
+                VbmetaDescriptorManifest::KernelCmdline { flags, cmdline } => {
+                    *flags = 2;
+                    *cmdline = "androidboot.veritymode=disabled".to_string();
+                }
+                _ => {}
+            }
+        }
+
+        let repacked_edited = VbmetaImage::from_manifest(&edited_manifest)
+            .unwrap()
+            .build_and_sign(None)
+            .unwrap();
+        let parsed_edited = VbmetaImage::parse(&repacked_edited).unwrap();
+        assert_eq!(parsed_edited.signature_valid, Some(true));
+
+        match &parsed_edited.descriptors[1] {
+            AvbDescriptor::Hashtree(ht) => {
+                assert_eq!(ht.partition_name, "system");
+                assert_eq!(ht.image_size, 2 * 1024 * 1024);
+                assert_eq!(ht.root_digest, vec![0xCCu8; 32]);
+                assert_eq!(ht.fec_num_roots, 2);
+            }
+            _ => panic!("expected hashtree descriptor"),
+        }
+        match &parsed_edited.descriptors[2] {
+            AvbDescriptor::ChainPartition(cp) => {
+                assert_eq!(cp.partition_name, "vbmeta_system");
+                assert_eq!(cp.rollback_index_location, 7);
+                assert_eq!(cp.public_key, pk4096);
+            }
+            _ => panic!("expected chain partition descriptor"),
+        }
+        match &parsed_edited.descriptors[3] {
+            AvbDescriptor::KernelCmdline(kc) => {
+                assert_eq!(kc.flags, 2);
+                assert_eq!(kc.cmdline, "androidboot.veritymode=disabled");
+            }
+            _ => panic!("expected kernel cmdline descriptor"),
+        }
+    }
+
+    #[test]
+    fn avb_verify_extract_pubkey_and_erase_footer() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Build a footer-signed boot.img (RSA-2048) and a chained vendor_boot.img (RSA-4096).
+        let boot_payload = vec![0x5Au8; 8192];
+        let boot_cfg = AvbFooterConfig {
+            partition_name: "boot".to_string(),
+            partition_size: 65536,
+            algorithm: AvbAlgorithmType::Sha256Rsa2048,
+            hash_algorithm: "sha256".to_string(),
+            salt_hex: "01020304".to_string(),
+            rollback_index: 0,
+            rollback_index_location: 0,
+            flags: 0,
+            hash_flags: 0,
+            release_string: None,
+            props: Vec::new(),
+            raw_extra_descriptors_hex: Vec::new(),
+            original: None,
+        };
+        let signed_boot = append_hash_footer(&boot_payload, &boot_cfg, None).unwrap();
+        let boot_path = tmp.path().join("boot.img");
+        fs::write(&boot_path, &signed_boot).unwrap();
+
+        // Verify footer-signed boot.img succeeds.
+        let report = verify_avb_image(&boot_path, None, &[], false).unwrap();
+        assert!(report.verified, "errors: {:?}", report.errors);
+        assert_eq!(report.mode, "footer");
+        assert!(report.signature_ok);
+        assert_eq!(report.partitions.len(), 1);
+        assert!(report.partitions[0].ok);
+
+        // Extract public key & verify against extracted .avbpubkey.
+        let extracted_pk = extract_public_key_from_bytes(&signed_boot).unwrap();
+        let pubkey_path = tmp.path().join("boot.avbpubkey");
+        fs::write(&pubkey_path, &extracted_pk).unwrap();
+        let report_key = verify_avb_image(&boot_path, Some(&pubkey_path), &[], false).unwrap();
+        assert!(report_key.verified);
+        assert_eq!(report_key.expected_key_matched, Some(true));
+
+        // Erase footer recovers exact original payload.
+        let stripped = erase_avb_footer(&signed_boot).unwrap();
+        assert_eq!(stripped, boot_payload);
+
+        // Tampering payload byte causes footer verification to fail.
+        let mut tampered_boot = signed_boot.clone();
+        tampered_boot[10] ^= 0xFF;
+        let tampered_path = tmp.path().join("boot_tampered.img");
+        fs::write(&tampered_path, &tampered_boot).unwrap();
+        let bad_report = verify_avb_image(&tampered_path, None, &[], false).unwrap();
+        assert!(!bad_report.verified);
+        assert!(!bad_report.partitions[0].ok);
+
+        // Build standalone vbmeta.img with a Hash descriptor for boot and ChainPartition for vbmeta_system.
+        let vb_sys = VbmetaImage {
+            required_libavb_version_major: 1,
+            required_libavb_version_minor: 0,
+            algorithm: AvbAlgorithmType::Sha256Rsa4096,
+            rollback_index: 0,
+            flags: 0,
+            rollback_index_location: 1,
+            release_string: "amg test".to_string(),
+            descriptors: Vec::new(),
+            public_key: Vec::new(),
+            public_key_metadata: Vec::new(),
+            hash: Vec::new(),
+            signature: Vec::new(),
+            signature_valid: None,
+            original_size: 0,
+        };
+        let vb_sys_bytes = vb_sys.build_and_sign(None).unwrap();
+        let vb_sys_path = tmp.path().join("vbmeta_system.img");
+        fs::write(&vb_sys_path, &vb_sys_bytes).unwrap();
+        let vb_sys_pk = extract_public_key_from_bytes(&vb_sys_bytes).unwrap();
+
+        let boot_salt = vec![0xDE, 0xAD];
+        let boot_digest = compute_hash("sha256", &boot_salt, &boot_payload).unwrap();
+        let root_vb = VbmetaImage {
+            required_libavb_version_major: 1,
+            required_libavb_version_minor: 0,
+            algorithm: AvbAlgorithmType::Sha256Rsa2048,
+            rollback_index: 0,
+            flags: 0,
+            rollback_index_location: 0,
+            release_string: "amg test".to_string(),
+            descriptors: vec![
+                AvbDescriptor::Hash(AvbHashDescriptor {
+                    image_size: boot_payload.len() as u64,
+                    hash_algorithm: "sha256".to_string(),
+                    partition_name: "boot".to_string(),
+                    salt: boot_salt,
+                    digest: boot_digest,
+                    flags: 0,
+                }),
+                AvbDescriptor::ChainPartition(AvbChainPartitionDescriptor {
+                    rollback_index_location: 1,
+                    partition_name: "vbmeta_system".to_string(),
+                    public_key: vb_sys_pk,
+                    flags: 0,
+                }),
+            ],
+            public_key: Vec::new(),
+            public_key_metadata: Vec::new(),
+            hash: Vec::new(),
+            signature: Vec::new(),
+            signature_valid: None,
+            original_size: 0,
+        };
+        let root_vb_bytes = root_vb.build_and_sign(None).unwrap();
+        let root_vb_path = tmp.path().join("vbmeta.img");
+        fs::write(&root_vb_path, &root_vb_bytes).unwrap();
+
+        // Verify with --follow-chain auto-discovers boot.img and vbmeta_system.img.
+        let chain_report = verify_avb_image(&root_vb_path, None, &[], true).unwrap();
+        assert!(chain_report.verified, "errors: {:?}", chain_report.errors);
+        assert_eq!(chain_report.partitions.len(), 2);
+        assert!(chain_report.partitions.iter().all(|p| p.ok));
     }
 }

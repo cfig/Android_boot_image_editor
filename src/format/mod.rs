@@ -3,7 +3,13 @@
 pub mod avb;
 mod avb_keys;
 pub mod boot;
+pub mod dtb;
+pub mod dtbo;
 pub mod kernel;
+pub mod misc;
+pub mod payload;
+pub mod sparse;
+pub mod vb1;
 pub mod vendor_boot;
 
 use std::fs;
@@ -14,19 +20,61 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AmgError, Result};
 use crate::format::avb::{VbmetaManifest, AVB_MAGIC};
 use crate::format::boot::{BootImage, BootManifest, BOOT_MAGIC};
+use crate::format::dtb::{DtbManifest, FDT_MAGIC};
+use crate::format::dtbo::{DtboManifest, DTBO_MAGIC};
+use crate::format::misc::{has_misc_magic, MiscManifest, MISC_MIN_SIZE};
+use crate::format::payload::{PayloadManifest, PAYLOAD_MAGIC};
+use crate::format::sparse::{SparseManifest, SPARSE_MAGIC};
 use crate::format::vendor_boot::{VendorBootManifest, VENDOR_BOOT_MAGIC};
+use crate::ramdisk::compress::{decompress, CompressionFormat};
+use crate::ramdisk::RamdiskManifest;
 
-/// High-level Android image format detected from magic bytes.
+/// High-level Android image format detected from magic bytes (and filename fallback for blank misc).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageKind {
     Boot,
     InitBoot,
     VendorBoot,
     Vbmeta,
+    Ramdisk,
+    Misc,
+    Sparse,
+    Dtbo,
+    Dtb,
+    Payload,
+}
+
+/// Check if `raw` begins with a CPIO `newc` (`070701`) or `crc` (`070702`) magic header.
+fn starts_with_cpio_magic(raw: &[u8]) -> bool {
+    let trimmed = raw
+        .iter()
+        .position(|&b| b != 0)
+        .map(|idx| &raw[idx..])
+        .unwrap_or(&[]);
+    trimmed.len() >= 6 && (&trimmed[0..6] == b"070701" || &trimmed[0..6] == b"070702")
+}
+
+/// Check if `data` is a standalone raw or compressed CPIO ramdisk image.
+pub fn is_raw_ramdisk(data: &[u8]) -> bool {
+    if starts_with_cpio_magic(data) {
+        return true;
+    }
+    let fmt = CompressionFormat::detect(data);
+    if fmt == CompressionFormat::Raw {
+        return false;
+    }
+    decompress(data)
+        .map(|(_, raw)| starts_with_cpio_magic(&raw))
+        .unwrap_or(false)
 }
 
 /// Detect the image format from leading bytes (no reliance on filename).
 pub fn detect_image_kind(data: &[u8]) -> Option<ImageKind> {
+    detect_image_kind_with_path(data, None)
+}
+
+/// Detect the image format from leading bytes, with a filename fallback for blank `/misc` images.
+pub fn detect_image_kind_with_path(data: &[u8], path: Option<&Path>) -> Option<ImageKind> {
     if data.len() >= 48 && &data[0..8] == BOOT_MAGIC {
         let header_version = u32::from_le_bytes(data[40..44].try_into().unwrap());
         let kernel_size = u32::from_le_bytes(data[8..12].try_into().unwrap());
@@ -40,9 +88,47 @@ pub fn detect_image_kind(data: &[u8]) -> Option<ImageKind> {
         Some(ImageKind::VendorBoot)
     } else if data.len() >= 4 && &data[0..4] == AVB_MAGIC {
         Some(ImageKind::Vbmeta)
+    } else if data.len() >= 32 && data[0..4] == DTBO_MAGIC {
+        Some(ImageKind::Dtbo)
+    } else if data.len() >= 40 && data[0..4] == FDT_MAGIC {
+        Some(ImageKind::Dtb)
+    } else if data.len() >= 24 && data[0..4] == PAYLOAD_MAGIC {
+        Some(ImageKind::Payload)
+    } else if data.len() >= 28 && data[0..4] == SPARSE_MAGIC {
+        Some(ImageKind::Sparse)
+    } else if is_raw_ramdisk(data) {
+        Some(ImageKind::Ramdisk)
+    } else if has_misc_magic(data) {
+        Some(ImageKind::Misc)
+    } else if data.len() >= MISC_MIN_SIZE && is_misc_filename(path) {
+        Some(ImageKind::Misc)
     } else {
         None
     }
+}
+
+fn is_misc_filename(path: Option<&Path>) -> bool {
+    let Some(stem) = path
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+    else {
+        return false;
+    };
+    let lower = stem.to_ascii_lowercase();
+    let base = lower.strip_suffix(".repacked").unwrap_or(&lower);
+    let base = base
+        .strip_suffix("_a")
+        .or_else(|| base.strip_suffix("_b"))
+        .unwrap_or(base);
+    base == "misc"
+}
+
+/// Manifest for a standalone raw/compressed CPIO `ramdisk.img` (without `ANDROID!` header).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawRamdiskManifest {
+    pub source_name: String,
+    pub original_size: usize,
+    pub ramdisk: RamdiskManifest,
 }
 
 /// Top-level workspace manifest serialized as `<out>/amg.json`.
@@ -53,6 +139,12 @@ pub enum AmgManifest {
     InitBoot(BootManifest),
     VendorBoot(VendorBootManifest),
     Vbmeta(VbmetaManifest),
+    Ramdisk(RawRamdiskManifest),
+    Misc(MiscManifest),
+    Sparse(SparseManifest),
+    Dtbo(DtboManifest),
+    Dtb(DtbManifest),
+    Payload(PayloadManifest),
 }
 
 impl AmgManifest {
@@ -63,6 +155,12 @@ impl AmgManifest {
             Self::Boot(m) | Self::InitBoot(m) => &m.source_name,
             Self::VendorBoot(m) => &m.source_name,
             Self::Vbmeta(m) => &m.source_name,
+            Self::Ramdisk(m) => &m.source_name,
+            Self::Misc(m) => &m.source_name,
+            Self::Sparse(m) => &m.source_name,
+            Self::Dtbo(m) => &m.source_name,
+            Self::Dtb(m) => &m.source_name,
+            Self::Payload(m) => &m.source_name,
         }
     }
 

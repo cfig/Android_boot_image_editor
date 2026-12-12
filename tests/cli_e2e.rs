@@ -3,7 +3,7 @@ use std::process::Command;
 
 use android_boot_image_editor::format::avb::{
     append_hash_footer, compute_hash, AvbAlgorithmType, AvbDescriptor, AvbFooterConfig,
-    AvbHashDescriptor, VbmetaImage,
+    AvbHashDescriptor, AvbKernelCmdlineDescriptor, VbmetaImage,
 };
 use android_boot_image_editor::format::boot::BootImage;
 use android_boot_image_editor::format::vendor_boot::{
@@ -395,4 +395,168 @@ fn e2e_vendor_boot_v4_workflow() {
     assert_eq!(json["image_type"], "vendor_boot");
     assert_eq!(json["header_version"], 4);
     assert_eq!(json["vendor_ramdisks"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn e2e_vbmeta_edit_and_avb_verify_helpers() {
+    let tmp = TempDir::new().unwrap();
+
+    // Create a footer-signed boot.img.
+    let raw_boot = vec![0x42u8; 8192];
+    let boot_cfg = AvbFooterConfig {
+        partition_name: "boot".to_string(),
+        partition_size: 65536,
+        algorithm: AvbAlgorithmType::Sha256Rsa2048,
+        hash_algorithm: "sha256".to_string(),
+        salt_hex: "aabbccdd".to_string(),
+        rollback_index: 0,
+        rollback_index_location: 0,
+        flags: 0,
+        hash_flags: 0,
+        release_string: None,
+        props: Vec::new(),
+        raw_extra_descriptors_hex: Vec::new(),
+        original: None,
+    };
+    let signed_boot = append_hash_footer(&raw_boot, &boot_cfg, None).unwrap();
+    let boot_path = tmp.path().join("boot.img");
+    fs::write(&boot_path, &signed_boot).unwrap();
+
+    // 1. amg avb verify boot.img --json
+    let verify_boot = Command::new(amg_bin())
+        .args(["avb", "verify", boot_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        verify_boot.status.success(),
+        "avb verify boot.img failed: {}",
+        String::from_utf8_lossy(&verify_boot.stderr)
+    );
+    let vj: serde_json::Value = serde_json::from_slice(&verify_boot.stdout).unwrap();
+    assert_eq!(vj["verified"], true);
+    assert_eq!(vj["mode"], "footer");
+
+    // 2. amg avb extract-public-key + verify with --key
+    let pubkey_path = tmp.path().join("boot.avbpubkey");
+    let extract = Command::new(amg_bin())
+        .args([
+            "avb",
+            "extract-public-key",
+            boot_path.to_str().unwrap(),
+            "-o",
+            pubkey_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(extract.status.success());
+
+    let verify_with_key = Command::new(amg_bin())
+        .args([
+            "avb",
+            "verify",
+            boot_path.to_str().unwrap(),
+            "--key",
+            pubkey_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(verify_with_key.status.success());
+
+    // 3. amg avb erase-footer
+    let stripped_path = tmp.path().join("boot.stripped.img");
+    let erase = Command::new(amg_bin())
+        .args([
+            "avb",
+            "erase-footer",
+            boot_path.to_str().unwrap(),
+            "-o",
+            stripped_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(erase.status.success());
+    assert_eq!(fs::read(&stripped_path).unwrap(), raw_boot);
+
+    // 4. Unpack vbmeta.img -> edit KernelCmdline in amg.json -> pack -> inspect & verify
+    let salt = vec![0x11, 0x22];
+    let digest = compute_hash("sha256", &salt, &raw_boot).unwrap();
+    let vb = VbmetaImage {
+        required_libavb_version_major: 1,
+        required_libavb_version_minor: 0,
+        algorithm: AvbAlgorithmType::Sha256Rsa2048,
+        rollback_index: 0,
+        flags: 0,
+        rollback_index_location: 0,
+        release_string: "amg e2e".to_string(),
+        descriptors: vec![
+            AvbDescriptor::Hash(AvbHashDescriptor {
+                image_size: raw_boot.len() as u64,
+                hash_algorithm: "sha256".to_string(),
+                partition_name: "boot".to_string(),
+                salt,
+                digest,
+                flags: 0,
+            }),
+            AvbDescriptor::KernelCmdline(AvbKernelCmdlineDescriptor {
+                flags: 1,
+                cmdline: "androidboot.mode=normal".to_string(),
+            }),
+        ],
+        public_key: Vec::new(),
+        public_key_metadata: Vec::new(),
+        hash: Vec::new(),
+        signature: Vec::new(),
+        signature_valid: None,
+        original_size: 0,
+    };
+    let vb_path = tmp.path().join("vbmeta.img");
+    fs::write(&vb_path, vb.build_and_sign(None).unwrap()).unwrap();
+
+    let out_dir = tmp.path().join("vb_unpack");
+    let unpack = Command::new(amg_bin())
+        .args([
+            "unpack",
+            vb_path.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(unpack.status.success());
+
+    let amg_json_path = out_dir.join("amg.json");
+    let raw_json = fs::read_to_string(&amg_json_path).unwrap();
+    let edited_json = raw_json.replace("androidboot.mode=normal", "androidboot.mode=edited");
+    fs::write(&amg_json_path, edited_json).unwrap();
+
+    let pack = Command::new(amg_bin())
+        .args(["pack", out_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pack.status.success());
+
+    let repacked_vb = out_dir.join("vbmeta.repacked.img");
+    let inspect = Command::new(amg_bin())
+        .args(["inspect", repacked_vb.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(inspect.status.success());
+    let ij: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(ij["descriptors"][1]["cmdline"], "androidboot.mode=edited");
+
+    let verify_vb = Command::new(amg_bin())
+        .args([
+            "avb",
+            "verify",
+            repacked_vb.to_str().unwrap(),
+            "--image",
+            &format!("boot={}", boot_path.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_vb.status.success(),
+        "avb verify repacked vbmeta failed: {}",
+        String::from_utf8_lossy(&verify_vb.stderr)
+    );
 }

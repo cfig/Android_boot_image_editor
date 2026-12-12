@@ -64,12 +64,16 @@ pub struct InspectArgs {
 
 #[derive(Debug, Args)]
 pub struct UnpackArgs {
-    /// Path to the Android image file
+    /// Path to the Android image file (boot, init_boot, vendor_boot, vbmeta, dtbo, dtb, ramdisk, misc, sparse, payload.bin, ota.zip)
     pub image: PathBuf,
 
     /// Output directory for unpacked contents
     #[arg(short, long, default_value = DEFAULT_OUT_DIR)]
     pub output: PathBuf,
+
+    /// Extract only specific partition(s) from OTA payload.bin / ota.zip (comma-separated or repeatable)
+    #[arg(short = 'p', long = "partition", value_delimiter = ',')]
+    pub partitions: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -95,11 +99,45 @@ pub struct AvbArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum AvbCommands {
+    /// Verify AVB 2.0 signature, footer hash digest, and optional chained/partition images
+    Verify(AvbVerifyArgs),
+
     /// Disable AVB verification and dm-verity (sets vbmeta flags = 2)
     DisableVerity(DisableVerityArgs),
 
-    /// Update hash descriptors in vbmeta.img from modified partition images
+    /// Update hash or chain-partition descriptors in vbmeta.img from modified partition images
     Update(AvbUpdateArgs),
+
+    /// Extract AOSP AVB public key binary (.avbpubkey) from a PEM key, vbmeta.img, or signed image
+    ExtractPublicKey(AvbExtractPubkeyArgs),
+
+    /// Strip trailing AVB footer and padding from a signed partition image
+    EraseFooter(AvbEraseFooterArgs),
+
+    /// Certify or re-sign a boot.img v4 GKI 2.0 16 KiB boot_signature (AOSP certify_bootimg)
+    CertifyBoot(AvbCertifyBootArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AvbVerifyArgs {
+    /// Path to vbmeta.img or an AVB-signed partition image (e.g. boot.img, vendor_boot.img)
+    pub image: PathBuf,
+
+    /// Optional expected key (.pem private/public key, .avbpubkey, or vbmeta.img)
+    #[arg(long)]
+    pub key: Option<PathBuf>,
+
+    /// Optional partition image mappings for vbmeta verification (<partition>=<path>)
+    #[arg(long = "image", value_name = "PART=PATH")]
+    pub images: Vec<String>,
+
+    /// Auto-discover and verify sibling <partition>.img files next to vbmeta.img
+    #[arg(long)]
+    pub follow_chain: bool,
+
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -132,6 +170,44 @@ pub struct AvbUpdateArgs {
     /// Optional custom PEM private key for re-signing
     #[arg(long)]
     pub key: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct AvbExtractPubkeyArgs {
+    /// Path to RSA PEM key, vbmeta.img, or AVB-signed partition image
+    pub input: PathBuf,
+
+    /// Output path for the .avbpubkey binary
+    #[arg(short, long)]
+    pub output: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct AvbEraseFooterArgs {
+    /// Path to an AVB-signed partition image
+    pub image: PathBuf,
+
+    /// Output path for the stripped image without AVB footer
+    #[arg(short, long)]
+    pub output: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct AvbCertifyBootArgs {
+    /// Path to a boot.img (header v4)
+    pub boot: PathBuf,
+
+    /// Output path for the certified boot.img
+    #[arg(short, long)]
+    pub output: PathBuf,
+
+    /// Optional custom PEM private key for signing (defaults to AOSP testkey_rsa4096)
+    #[arg(long)]
+    pub key: Option<PathBuf>,
+
+    /// Optional extra AVB properties to embed (KEY=VALUE, repeatable)
+    #[arg(long = "prop", value_name = "KEY=VALUE")]
+    pub props: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -229,10 +305,13 @@ fn localize_zh_cn(cmd: Command) -> Command {
                 .mut_arg("json", |a| a.help("以 JSON 格式输出"))
         })
         .mut_subcommand("unpack", |sub| {
-            sub.about("解包镜像到指定目录（自动识别 boot/init_boot/vendor_boot/vbmeta）")
+            sub.about("解包镜像到指定目录（自动识别 boot/vendor_boot/vbmeta/dtbo/dtb/ramdisk/misc/sparse/payload.bin/ota.zip）")
                 .disable_help_flag(true)
-                .mut_arg("image", |a| a.help("Android 镜像文件路径"))
+                .mut_arg("image", |a| a.help("Android 镜像或 OTA 包文件路径"))
                 .mut_arg("output", |a| a.help("解包输出目录"))
+                .mut_arg("partitions", |a| {
+                    a.help("仅从 OTA payload.bin / ota.zip 中提取指定分区（逗号分隔或重复传入，如 -p boot,init_boot）")
+                })
         })
         .mut_subcommand("pack", |sub| {
             sub.about("将解包目录重新打包并按原镜像 AVB 规范自动重签名")
@@ -274,8 +353,21 @@ fn localize_zh_cn(cmd: Command) -> Command {
                 })
         })
         .mut_subcommand("avb", |sub| {
-            sub.about("AVB 辅助命令（禁用校验、同步更新 vbmeta 哈希描述符）")
+            sub.about("AVB 辅助命令（验签校验、禁用校验、更新 vbmeta 描述符、提取公钥、移除 footer）")
                 .disable_help_flag(true)
+                .mut_subcommand("verify", |s| {
+                    s.about("校验 vbmeta.img 或带 AVB footer 的分区镜像（验签、校验哈希与链式分区）")
+                        .disable_help_flag(true)
+                        .mut_arg("image", |a| a.help("vbmeta.img 或带 AVB footer 的分区镜像路径"))
+                        .mut_arg("key", |a| a.help("可选：期望匹配的密钥（.pem / .avbpubkey / vbmeta.img）"))
+                        .mut_arg("images", |a| {
+                            a.help("可选：校验 vbmeta 引用的分区镜像映射，格式 <分区名>=<路径>")
+                        })
+                        .mut_arg("follow_chain", |a| {
+                            a.help("自动查找并校验 vbmeta.img 同目录下的 <分区名>.img")
+                        })
+                        .mut_arg("json", |a| a.help("以 JSON 格式输出校验报告"))
+                })
                 .mut_subcommand("disable-verity", |s| {
                     s.about("禁用 AVB 校验与 dm-verity（将 vbmeta flags 设为 2 并重签）")
                         .disable_help_flag(true)
@@ -284,7 +376,7 @@ fn localize_zh_cn(cmd: Command) -> Command {
                         .mut_arg("key", |a| a.help("可选：用于重签名的自定义 PEM 私钥路径"))
                 })
                 .mut_subcommand("update", |s| {
-                    s.about("根据修改后的分区镜像更新 vbmeta.img 中对应的哈希描述符并重签")
+                    s.about("根据修改后的分区镜像更新 vbmeta.img 中的哈希或链式分区描述符并重签")
                         .disable_help_flag(true)
                         .mut_arg("vbmeta", |a| a.help("vbmeta.img 文件路径"))
                         .mut_arg("images", |a| {
@@ -292,6 +384,28 @@ fn localize_zh_cn(cmd: Command) -> Command {
                         })
                         .mut_arg("output", |a| a.help("更新后的 vbmeta 输出路径"))
                         .mut_arg("key", |a| a.help("可选：用于重签名的自定义 PEM 私钥路径"))
+                })
+                .mut_subcommand("extract-public-key", |s| {
+                    s.about("从 PEM 密钥、vbmeta.img 或已签名镜像中提取 AOSP AVB 公钥（.avbpubkey）")
+                        .disable_help_flag(true)
+                        .mut_arg("input", |a| a.help("PEM 密钥、vbmeta.img 或带 AVB footer 的镜像路径"))
+                        .mut_arg("output", |a| a.help("输出 .avbpubkey 文件路径"))
+                })
+                .mut_subcommand("erase-footer", |s| {
+                    s.about("移除已签名分区镜像尾部的 AVB footer 与填充数据")
+                        .disable_help_flag(true)
+                        .mut_arg("image", |a| a.help("带 AVB footer 的分区镜像路径"))
+                        .mut_arg("output", |a| a.help("移除 footer 后的输出镜像路径"))
+                })
+                .mut_subcommand("certify-boot", |s| {
+                    s.about("为 boot.img v4 生成或重签 16 KiB GKI boot_signature（兼容 AOSP certify_bootimg）")
+                        .disable_help_flag(true)
+                        .mut_arg("boot", |a| a.help("boot.img (v4) 文件路径"))
+                        .mut_arg("output", |a| a.help("签名后的 boot.img 输出路径"))
+                        .mut_arg("key", |a| a.help("可选：用于签名的自定义 PEM 私钥路径"))
+                        .mut_arg("props", |a| {
+                            a.help("可选：附加 AVB 属性（格式 KEY=VALUE，可重复传入）")
+                        })
                 })
         })
         .mut_subcommand("completions", |sub| {

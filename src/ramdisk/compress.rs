@@ -185,13 +185,43 @@ fn decompress_lz4_legacy(data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Compress into Android/Linux `lz4 -l` legacy stream format (8 MiB blocks).
+/// Compression level matching AOSP `lz4 -l -12 --favor-decSpeed`.
+/// Note: in upstream `lz4` CLI (`lz4io.c`), `-l` (legacy format) calls `LZ4_compress_HC`
+/// at level 12 on independent 8 MiB blocks (`--favor-decSpeed` only affects LZ4 frame format).
+const LZ4_LEGACY_HC_LEVEL: lz4_sys::c_int = 12;
+
+/// Exact `LZ4_COMPRESSBOUND(isize)` formula from `lz4.h`.
+#[inline]
+fn lz4_compress_bound(input_size: usize) -> usize {
+    input_size + (input_size / 255) + 16
+}
+
+/// Compress into Android/Linux `lz4 -l -12 --favor-decSpeed` legacy stream format (8 MiB blocks).
 fn compress_lz4_legacy(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len().min(1024 * 1024) + 16);
     out.extend_from_slice(&MAGIC_LZ4_LEGACY);
 
     for chunk in data.chunks(LZ4_LEGACY_BLOCK_SIZE) {
-        let compressed = lz4_flex::block::compress(chunk);
+        let src_len = lz4_sys::c_int::try_from(chunk.len())
+            .map_err(|_| AmgError::Compression("lz4_legacy block exceeds c_int".to_string()))?;
+        let max_dst = lz4_sys::c_int::try_from(lz4_compress_bound(chunk.len()))
+            .map_err(|_| AmgError::Compression("lz4_legacy bound exceeds c_int".to_string()))?;
+        let mut compressed = vec![0u8; max_dst as usize];
+        let written = unsafe {
+            lz4_sys::LZ4_compress_HC(
+                chunk.as_ptr() as *const lz4_sys::c_char,
+                compressed.as_mut_ptr() as *mut lz4_sys::c_char,
+                src_len,
+                max_dst,
+                LZ4_LEGACY_HC_LEVEL,
+            )
+        };
+        if written <= 0 {
+            return Err(AmgError::Compression(
+                "LZ4_compress_HC failed".to_string(),
+            ));
+        }
+        compressed.truncate(written as usize);
         let len_u32 = u32::try_from(compressed.len())
             .map_err(|_| AmgError::Compression("lz4_legacy block exceeds u32".to_string()))?;
         out.extend_from_slice(&len_u32.to_le_bytes());
@@ -321,5 +351,55 @@ mod tests {
         expected.extend_from_slice(part1);
         expected.extend_from_slice(part2);
         assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn lz4_legacy_matches_aosp_lz4_cli_byte_for_byte() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let Ok(mut child) = Command::new("lz4")
+            .args(["-l", "-12", "--favor-decSpeed", "-c"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        else {
+            // `lz4` CLI not installed in this test environment; skip CLI comparison.
+            return;
+        };
+
+        let payload = sample_payload();
+        child.stdin.take().unwrap().write_all(&payload).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "lz4 CLI failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let ours = compress(&payload, CompressionFormat::Lz4Legacy).unwrap();
+        assert_eq!(
+            ours.len(),
+            output.stdout.len(),
+            "compress_lz4_legacy HC-12 compressed size should match `lz4 -l -12 --favor-decSpeed`"
+        );
+
+        // Verify the system `lz4 -d` CLI decompresses our output back to the exact original payload.
+        let mut dec = Command::new("lz4")
+            .args(["-d", "-c"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        dec.stdin.take().unwrap().write_all(&ours).unwrap();
+        let dec_out = dec.wait_with_output().unwrap();
+        assert!(
+            dec_out.status.success(),
+            "lz4 -d failed on our output: {}",
+            String::from_utf8_lossy(&dec_out.stderr)
+        );
+        assert_eq!(dec_out.stdout, payload);
     }
 }

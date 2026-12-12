@@ -6,9 +6,11 @@ use sha1::{Digest, Sha1};
 
 use crate::error::{AmgError, Result};
 use crate::format::avb::{
-    vbmeta_total_len, AvbDescriptor, AvbFooter, AvbFooterConfig, AvbFooterInspectInfo,
-    VbmetaImage, VbmetaInspectInfo, AVB_MAGIC,
+    append_hash_footer, compute_hash, encode_property_descriptor, extract_avb_footer_config,
+    vbmeta_total_len, AvbAlgorithmType, AvbDescriptor, AvbFooter, AvbFooterConfig,
+    AvbFooterInspectInfo, AvbHashDescriptor, VbmetaImage, VbmetaInspectInfo, AVB_MAGIC,
 };
+use crate::format::dtb::{pack_dtb_blob, unpack_dtb_blob, DtbEntryManifest, FDT_MAGIC};
 use crate::format::kernel::extract_kernel_diagnostics;
 use crate::ramdisk::compress::CompressionFormat;
 use crate::ramdisk::{pack_ramdisk, unpack_ramdisk, RamdiskManifest};
@@ -100,9 +102,13 @@ pub struct BootManifest {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ramdisk: Option<RamdiskManifest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dtb_entries: Vec<DtbEntryManifest>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avb: Option<AvbFooterConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vb1: Option<crate::format::vb1::Vb1Config>,
 
     pub original_size: u64,
 }
@@ -143,6 +149,8 @@ pub struct BootInspectInfo {
     pub gki_signatures: Option<Vec<VbmetaInspectInfo>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avb: Option<AvbFooterInspectInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vb1: Option<crate::format::vb1::Vb1InspectInfo>,
 }
 
 fn is_zero(v: &usize) -> bool {
@@ -502,7 +510,35 @@ impl BootImage {
             gki_signature_size: self.gki_signature.len(),
             gki_signatures,
             avb: None,
+            vb1: None,
         }
+    }
+
+    /// Compute the page-aligned byte length of this boot image payload (where trailing VB 1.0 signature begins).
+    pub fn payload_end_offset(&self) -> usize {
+        let page = self.page_size.max(2048) as usize;
+        let align = |n: usize| {
+            if n == 0 {
+                0
+            } else {
+                n.div_ceil(page) * page
+            }
+        };
+        let mut total = page; // header page
+        total += align(self.kernel.len());
+        total += align(self.ramdisk.len());
+        if self.header_version <= 2 {
+            total += align(self.second.len());
+            if self.header_version >= 1 {
+                total += align(self.recovery_dtbo.len());
+            }
+            if self.header_version >= 2 {
+                total += align(self.dtb.len());
+            }
+        } else if self.header_version == 4 {
+            total += align(self.boot_signature.len());
+        }
+        total
     }
 
     /// Serialize this `BootImage` into valid AOSP binary format.
@@ -693,8 +729,14 @@ impl BootImage {
         if !self.recovery_dtbo.is_empty() {
             fs::write(out_dir.join("recovery_dtbo"), &self.recovery_dtbo)?;
         }
+        let mut dtb_entries = Vec::new();
         if !self.dtb.is_empty() {
             fs::write(out_dir.join("dtb"), &self.dtb)?;
+            if self.dtb.len() >= 4 && self.dtb[0..4] == FDT_MAGIC {
+                if let Ok(entries) = unpack_dtb_blob(&self.dtb, out_dir, "dtb") {
+                    dtb_entries = entries;
+                }
+            }
         }
         if !self.boot_signature.is_empty() {
             fs::write(out_dir.join("boot_signature"), &self.boot_signature)?;
@@ -747,7 +789,9 @@ impl BootImage {
             has_boot_signature: !self.boot_signature.is_empty(),
             has_gki_signature: !self.gki_signature.is_empty(),
             ramdisk: ramdisk_manifest,
+            dtb_entries,
             avb: None,
+            vb1: None,
             original_size: self.original_size,
         })
     }
@@ -770,7 +814,11 @@ impl BootImage {
         };
         let second = read_opt(manifest.has_second, "second")?;
         let recovery_dtbo = read_opt(manifest.has_recovery_dtbo, "recovery_dtbo")?;
-        let dtb = read_opt(manifest.has_dtb, "dtb")?;
+        let dtb = if !manifest.dtb_entries.is_empty() {
+            pack_dtb_blob(dir, &manifest.dtb_entries)?
+        } else {
+            read_opt(manifest.has_dtb, "dtb")?
+        };
         let boot_signature = read_opt(manifest.has_boot_signature, "boot_signature")?;
         let gki_signature = read_opt(manifest.has_gki_signature, "gki_boot_signature")?;
 
@@ -796,6 +844,252 @@ impl BootImage {
             original_size: manifest.original_size,
         })
     }
+
+    /// Serialize the v4 boot image header + kernel + ramdisk WITHOUT any `boot_signature`
+    /// or `gki_signature` block (`signature_size = 0`), matching the input bytes hashed
+    /// by AOSP `certify_bootimg` for the `boot` VBMeta descriptor.
+    pub fn to_bytes_v4_without_signature(&self) -> Result<Vec<u8>> {
+        if self.header_version != 4 {
+            return Err(AmgError::InvalidImage(format!(
+                "v4 boot signature requires boot header v4 (got v{})",
+                self.header_version
+            )));
+        }
+        let mut unsigned = self.clone();
+        unsigned.boot_signature.clear();
+        unsigned.gki_signature.clear();
+        unsigned.to_bytes_v3_to_v4()
+    }
+
+    /// Re-sign embedded boot v4 `boot_signature` or GKI 2.0 `gki_boot_signature` blobs
+    /// (matching AOSP `certify_bootimg`) when `kernel`/boot payload changed or a custom
+    /// `key_path` is provided.
+    ///
+    /// Preserves the exact original signature bytes (0-diff) when payloads are unchanged
+    /// and `key_path` is `None`. Returns `Ok(true)` if signatures were re-signed.
+    pub fn resign_v4_signatures(&mut self, key_path: Option<&Path>) -> Result<bool> {
+        if self.header_version != 4 {
+            return Ok(false);
+        }
+        let is_declared = !self.boot_signature.is_empty();
+        let is_gki = !is_declared && !self.gki_signature.is_empty();
+        if !is_declared && !is_gki {
+            return Ok(false);
+        }
+
+        let unsigned_boot = self.to_bytes_v4_without_signature()?;
+        let orig_sig = if is_declared {
+            &self.boot_signature
+        } else {
+            &self.gki_signature
+        };
+        let mut blobs = parse_gki_signature_blobs(orig_sig);
+        if blobs.is_empty() {
+            return Ok(false);
+        }
+
+        // Check whether existing descriptors already match current boot & kernel payloads.
+        let mut all_match = true;
+        let mut has_known_target = false;
+        for vb in &blobs {
+            for desc in &vb.descriptors {
+                if let AvbDescriptor::Hash(h) = desc {
+                    let target: Option<&[u8]> = match h.partition_name.as_str() {
+                        "boot" => Some(&unsigned_boot),
+                        "generic_kernel" => Some(&self.kernel),
+                        _ => None,
+                    };
+                    if let Some(payload) = target {
+                        has_known_target = true;
+                        let actual = compute_hash(&h.hash_algorithm, &h.salt, payload)?;
+                        if h.image_size != payload.len() as u64 || h.digest != actual {
+                            all_match = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !has_known_target || (all_match && key_path.is_none()) {
+            return Ok(false);
+        }
+
+        let target_len = orig_sig.len().max(GKI_V2_SIGNATURE_SIZE);
+        let resigned = rebuild_v4_signature_block(
+            &mut blobs,
+            &unsigned_boot,
+            &self.kernel,
+            key_path,
+            &[],
+            target_len,
+        )?;
+
+        if is_declared {
+            self.boot_signature = resigned;
+        } else {
+            self.gki_signature = resigned;
+        }
+        Ok(true)
+    }
+}
+
+/// Certify or re-certify an Android `boot.img` v4 with a 16 KiB AOSP `certify_bootimg`
+/// GKI boot signature (`boot` + `generic_kernel` AVB 2.0 VBMeta blobs).
+///
+/// If the input `boot.img` already has an outer AVB 2.0 footer, it is automatically
+/// re-signed as well so the output image remains fully verified end-to-end.
+pub fn certify_boot_v4_image(
+    image_bytes: &[u8],
+    key_path: Option<&Path>,
+    extra_props: &[(String, String)],
+    algorithm: Option<AvbAlgorithmType>,
+) -> Result<Vec<u8>> {
+    let mut boot = BootImage::parse(image_bytes)?;
+    if boot.header_version != 4 {
+        return Err(AmgError::InvalidImage(format!(
+            "certify-boot requires boot image header v4 (got v{})",
+            boot.header_version
+        )));
+    }
+    if boot.kernel.is_empty() {
+        return Err(AmgError::InvalidImage(
+            "certify-boot requires a boot.img containing a kernel (not init_boot.img)".to_string(),
+        ));
+    }
+
+    let outer_avb = extract_avb_footer_config(image_bytes)?;
+    let unsigned_boot = boot.to_bytes_v4_without_signature()?;
+
+    let existing_declared = !boot.boot_signature.is_empty();
+    let existing_gki = !existing_declared && !boot.gki_signature.is_empty();
+
+    let (mut blobs, target_len) = if existing_declared || existing_gki {
+        let orig = if existing_declared {
+            &boot.boot_signature
+        } else {
+            &boot.gki_signature
+        };
+        let parsed = parse_gki_signature_blobs(orig);
+        let len = orig.len().max(GKI_V2_SIGNATURE_SIZE);
+        (parsed, len)
+    } else {
+        (Vec::new(), GKI_V2_SIGNATURE_SIZE)
+    };
+
+    if blobs.is_empty() {
+        let alg = algorithm.unwrap_or(AvbAlgorithmType::Sha256Rsa4096);
+        let make_blob = |part_name: &str, payload: &[u8]| -> Result<VbmetaImage> {
+            let salt = vec![0u8; 32];
+            let digest = compute_hash("sha256", &salt, payload)?;
+            Ok(VbmetaImage {
+                required_libavb_version_major: 1,
+                required_libavb_version_minor: 0,
+                algorithm: alg,
+                rollback_index: 0,
+                flags: 0,
+                rollback_index_location: 0,
+                release_string: concat!("amg ", env!("CARGO_PKG_VERSION")).to_string(),
+                descriptors: vec![AvbDescriptor::Hash(AvbHashDescriptor {
+                    image_size: payload.len() as u64,
+                    hash_algorithm: "sha256".to_string(),
+                    partition_name: part_name.to_string(),
+                    salt,
+                    digest,
+                    flags: 0,
+                })],
+                public_key: Vec::new(),
+                public_key_metadata: Vec::new(),
+                hash: Vec::new(),
+                signature: Vec::new(),
+                signature_valid: None,
+                original_size: 0,
+            })
+        };
+        blobs.push(make_blob("boot", &unsigned_boot)?);
+        blobs.push(make_blob("generic_kernel", &boot.kernel)?);
+    } else if let Some(alg) = algorithm {
+        for vb in &mut blobs {
+            vb.algorithm = alg;
+        }
+    }
+
+    let sig_block = rebuild_v4_signature_block(
+        &mut blobs,
+        &unsigned_boot,
+        &boot.kernel,
+        key_path,
+        extra_props,
+        target_len,
+    )?;
+
+    if existing_gki {
+        boot.gki_signature = sig_block;
+    } else {
+        boot.boot_signature = sig_block;
+    }
+
+    let raw = boot.to_bytes()?;
+    if let Some(avb_cfg) = outer_avb {
+        append_hash_footer(&raw, &avb_cfg, key_path)
+    } else {
+        Ok(raw)
+    }
+}
+
+fn rebuild_v4_signature_block(
+    blobs: &mut [VbmetaImage],
+    unsigned_boot: &[u8],
+    kernel: &[u8],
+    key_path: Option<&Path>,
+    extra_props: &[(String, String)],
+    min_block_len: usize,
+) -> Result<Vec<u8>> {
+    let mut combined = Vec::with_capacity(min_block_len);
+
+    for vb in blobs.iter_mut() {
+        for desc in &mut vb.descriptors {
+            if let AvbDescriptor::Hash(h) = desc {
+                let target: Option<&[u8]> = match h.partition_name.as_str() {
+                    "boot" => Some(unsigned_boot),
+                    "generic_kernel" => Some(kernel),
+                    _ => None,
+                };
+                if let Some(payload) = target {
+                    h.image_size = payload.len() as u64;
+                    h.digest = compute_hash(&h.hash_algorithm, &h.salt, payload)?;
+                }
+            }
+        }
+
+        // Apply or update any user-specified AVB properties.
+        for (k, v) in extra_props {
+            let prop_raw = encode_property_descriptor(k, v)?;
+            let mut updated = false;
+            for desc in &mut vb.descriptors {
+                if let AvbDescriptor::Property { key, value, raw } = desc {
+                    if key == k {
+                        *value = v.clone();
+                        *raw = prop_raw.clone();
+                        updated = true;
+                    }
+                }
+            }
+            if !updated {
+                vb.descriptors.push(AvbDescriptor::Property {
+                    key: k.clone(),
+                    value: v.clone(),
+                    raw: prop_raw,
+                });
+            }
+        }
+
+        let signed_blob = vb.build_and_sign(key_path)?;
+        combined.extend_from_slice(&signed_blob);
+    }
+
+    let final_len = page_align(combined.len().max(min_block_len), BOOT_V3_PAGE_SIZE as usize);
+    combined.resize(final_len, 0);
+    Ok(combined)
 }
 
 /// Probe for an undeclared 16 KB GKI 2.0 boot signature block (`sig.boot` + `sig.kernel`)
@@ -1187,5 +1481,86 @@ mod tests {
         let repacked_full =
             append_hash_footer(&repacked_raw, manifest.avb.as_ref().unwrap(), None).unwrap();
         assert_eq!(repacked_full, full_img);
+    }
+
+    #[test]
+    fn boot_v4_certify_and_resign_on_kernel_edit() {
+        let orig_kernel = vec![0x33u8; 8192];
+        let base_boot = BootImage {
+            header_version: 4,
+            page_size: BOOT_V3_PAGE_SIZE,
+            os_version: Some("14.0.0".to_string()),
+            os_patch_level: Some("2025-01".to_string()),
+            cmdline: "console=ttyMSM0".to_string(),
+            name: String::new(),
+            kernel_addr: 0,
+            ramdisk_addr: 0,
+            second_addr: 0,
+            tags_addr: 0,
+            dtb_addr: 0,
+            kernel: orig_kernel.clone(),
+            ramdisk: Vec::new(),
+            second: Vec::new(),
+            recovery_dtbo: Vec::new(),
+            dtb: Vec::new(),
+            boot_signature: Vec::new(),
+            gki_signature: Vec::new(),
+            original_size: 0,
+        };
+        let raw_unsigned = base_boot.to_bytes().unwrap();
+
+        // 1. Certify an uncertified boot v4 image with custom property.
+        let props = vec![(
+            "com.android.build.boot.os_version".to_string(),
+            "14".to_string(),
+        )];
+        let certified_bytes = certify_boot_v4_image(&raw_unsigned, None, &props, None).unwrap();
+        let mut parsed = BootImage::parse(&certified_bytes).unwrap();
+        assert_eq!(parsed.boot_signature.len(), GKI_V2_SIGNATURE_SIZE);
+
+        let blobs = parse_gki_signature_blobs(&parsed.boot_signature);
+        assert_eq!(blobs.len(), 2);
+        assert_eq!(blobs[0].signature_valid, Some(true));
+        assert_eq!(blobs[1].signature_valid, Some(true));
+
+        // 2. Unmodified boot image -> resign_v4_signatures(None) must be a no-op (0-diff).
+        assert!(!parsed.resign_v4_signatures(None).unwrap());
+
+        // 3. Replace kernel -> resign_v4_signatures(None) must re-hash and re-sign both blobs.
+        let new_kernel = vec![0x99u8; 12288];
+        parsed.kernel = new_kernel.clone();
+        assert!(parsed.resign_v4_signatures(None).unwrap());
+        assert_eq!(parsed.boot_signature.len(), GKI_V2_SIGNATURE_SIZE);
+
+        let unsigned_new = parsed.to_bytes_v4_without_signature().unwrap();
+        let new_blobs = parse_gki_signature_blobs(&parsed.boot_signature);
+        assert_eq!(new_blobs.len(), 2);
+        assert_eq!(new_blobs[0].signature_valid, Some(true));
+        assert_eq!(new_blobs[1].signature_valid, Some(true));
+
+        // Verify updated digests match new unsigned_boot and new_kernel.
+        for vb in &new_blobs {
+            for desc in &vb.descriptors {
+                if let AvbDescriptor::Hash(h) = desc {
+                    match h.partition_name.as_str() {
+                        "boot" => {
+                            assert_eq!(h.image_size, unsigned_new.len() as u64);
+                            assert_eq!(
+                                h.digest,
+                                compute_hash(&h.hash_algorithm, &h.salt, &unsigned_new).unwrap()
+                            );
+                        }
+                        "generic_kernel" => {
+                            assert_eq!(h.image_size, new_kernel.len() as u64);
+                            assert_eq!(
+                                h.digest,
+                                compute_hash(&h.hash_algorithm, &h.salt, &new_kernel).unwrap()
+                            );
+                        }
+                        other => panic!("unexpected partition {other}"),
+                    }
+                }
+            }
+        }
     }
 }

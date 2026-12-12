@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AmgError, Result};
 use crate::format::avb::{AvbFooterConfig, AvbFooterInspectInfo};
+use crate::format::dtb::{pack_dtb_blob, unpack_dtb_blob, DtbEntryManifest, FDT_MAGIC};
 use crate::ramdisk::compress::CompressionFormat;
 use crate::ramdisk::{pack_ramdisk, unpack_ramdisk, RamdiskManifest};
 
@@ -128,6 +129,8 @@ pub struct VendorBootManifest {
     pub ramdisks: Vec<VendorRamdiskFragmentManifest>,
     #[serde(default)]
     pub has_dtb: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dtb_entries: Vec<DtbEntryManifest>,
     #[serde(default)]
     pub has_bootconfig: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -600,8 +603,14 @@ impl VendorBootImage {
             });
         }
 
+        let mut dtb_entries = Vec::new();
         if !self.dtb.is_empty() {
             fs::write(out_dir.join("dtb"), &self.dtb)?;
+            if self.dtb.len() >= 4 && self.dtb[0..4] == FDT_MAGIC {
+                if let Ok(entries) = unpack_dtb_blob(&self.dtb, out_dir, "dtb") {
+                    dtb_entries = entries;
+                }
+            }
         }
         if !self.bootconfig.is_empty() {
             fs::write(out_dir.join("bootconfig"), &self.bootconfig)?;
@@ -620,6 +629,7 @@ impl VendorBootImage {
             has_ramdisk_table: self.has_ramdisk_table,
             ramdisks: ramdisk_manifests,
             has_dtb: !self.dtb.is_empty(),
+            dtb_entries,
             has_bootconfig: !self.bootconfig.is_empty(),
             avb: None,
             original_size: self.original_size,
@@ -644,7 +654,9 @@ impl VendorBootImage {
         }
 
         let dtb_path = dir.join("dtb");
-        let dtb = if manifest.has_dtb || dtb_path.exists() {
+        let dtb = if !manifest.dtb_entries.is_empty() {
+            pack_dtb_blob(dir, &manifest.dtb_entries)?
+        } else if manifest.has_dtb || dtb_path.exists() {
             fs::read(&dtb_path)?
         } else {
             Vec::new()

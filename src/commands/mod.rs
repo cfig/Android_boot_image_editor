@@ -7,19 +7,39 @@ use tracing::{info, warn};
 
 use crate::adb::{flash_partition, pull_partition, FlashOptions, PullOptions};
 use crate::cli::{
-    AvbArgs, AvbCommands, AvbUpdateArgs, Commands, CompletionsArgs, DisableVerityArgs, FlashArgs,
+    AvbArgs, AvbCertifyBootArgs, AvbCommands, AvbEraseFooterArgs, AvbExtractPubkeyArgs,
+    AvbUpdateArgs, AvbVerifyArgs, Commands, CompletionsArgs, DisableVerityArgs, FlashArgs,
     InspectArgs, PackArgs, PullArgs, UnpackArgs,
 };
 use crate::error::{AmgError, Result};
 use crate::format::avb::{
     append_hash_footer, describe_pack_signing_key, describe_signing_key_match, disable_verity,
-    extract_avb_footer_config, identify_signing_key, inspect_avb_footer, update_vbmeta_hashes,
-    AvbAlgorithmType, AvbDescriptor, AvbDescriptorInspectInfo, AvbFooterConfig,
-    AvbFooterInspectInfo, VbmetaImage, VbmetaInspectInfo,
+    erase_avb_footer, extract_avb_footer_config, identify_signing_key, inspect_avb_footer,
+    load_avb_public_key_from_path, update_vbmeta_hashes, verify_avb_image, AvbAlgorithmType,
+    AvbDescriptor, AvbDescriptorInspectInfo, AvbFooterConfig, AvbFooterInspectInfo,
+    AvbVerifyReport, VbmetaImage, VbmetaInspectInfo,
 };
-use crate::format::boot::{parse_gki_signature_blobs, BootImage, BootInspectInfo};
+use crate::format::boot::{
+    certify_boot_v4_image, parse_gki_signature_blobs, BootImage, BootInspectInfo,
+};
+use crate::format::dtb::{
+    inspect_dtb_bytes, pack_dtb_blob, unpack_dtb_blob, DtbInspectInfo, DtbManifest,
+};
+use crate::format::dtbo::{DtboImage, DtboInspectInfo};
+use crate::format::misc::{MiscImage, MiscInspectInfo};
+use crate::format::payload::{
+    inspect_payload_file, is_payload_or_ota_zip_file, pack_ota_zip_file, pack_payload_file,
+    unpack_payload_file, PayloadInspectInfo,
+};
+use crate::format::sparse::{
+    inspect_sparse_file, is_sparse_file, pack_sparse_file, unpack_sparse_file, SparseInspectInfo,
+};
+use crate::format::vb1::{append_vb1_signature, extract_vb1_config, inspect_vb1_signature};
 use crate::format::vendor_boot::{VendorBootImage, VendorBootInspectInfo};
-use crate::format::{detect_image_kind, AmgManifest, ImageKind};
+use crate::format::{detect_image_kind_with_path, AmgManifest, ImageKind, RawRamdiskManifest};
+use crate::ramdisk::compress::decompress;
+use crate::ramdisk::cpio::parse_cpio;
+use crate::ramdisk::{pack_ramdisk, unpack_ramdisk};
 
 pub fn dispatch(command: Commands) -> Result<()> {
     match command {
@@ -33,13 +53,55 @@ pub fn dispatch(command: Commands) -> Result<()> {
     }
 }
 
+#[derive(serde::Serialize)]
+struct RawRamdiskInspectInfo {
+    format: String,
+    compressed_size: usize,
+    compression: String,
+    uncompressed_size: usize,
+    entries: usize,
+    regular_files: usize,
+    directories: usize,
+    symlinks: usize,
+    special_nodes: usize,
+}
+
 fn run_inspect(args: InspectArgs) -> Result<()> {
+    // Fast streaming paths for potentially multi-GB sparse or OTA payload/ota.zip images.
+    if is_sparse_file(&args.image)? {
+        let info = inspect_sparse_file(&args.image)?;
+        if args.json {
+            let json = serde_json::to_string_pretty(&info).map_err(|e| {
+                AmgError::InvalidImage(format!("failed to serialize sparse info: {e}"))
+            })?;
+            println!("{json}");
+        } else {
+            print_sparse_inspect(&args.image, &info);
+        }
+        return Ok(());
+    }
+    if is_payload_or_ota_zip_file(&args.image)? {
+        let info = inspect_payload_file(&args.image)?;
+        if args.json {
+            let json = serde_json::to_string_pretty(&info).map_err(|e| {
+                AmgError::InvalidImage(format!("failed to serialize payload info: {e}"))
+            })?;
+            println!("{json}");
+        } else {
+            print_payload_inspect(&args.image, &info);
+        }
+        return Ok(());
+    }
+
     let data = fs::read(&args.image)?;
-    match detect_image_kind(&data) {
+    match detect_image_kind_with_path(&data, Some(&args.image)) {
         Some(ImageKind::Boot | ImageKind::InitBoot) => {
             let image = BootImage::parse(&data)?;
             let mut info = image.inspect_info();
             info.avb = inspect_avb_footer(&data)?;
+            if info.avb.is_none() {
+                info.vb1 = inspect_vb1_signature(&data, image.payload_end_offset())?;
+            }
             if args.json {
                 let json = serde_json::to_string_pretty(&info).map_err(|e| {
                     AmgError::InvalidImage(format!("failed to serialize inspect info: {e}"))
@@ -77,7 +139,242 @@ fn run_inspect(args: InspectArgs) -> Result<()> {
             }
             Ok(())
         }
+        Some(ImageKind::Ramdisk) => {
+            let (fmt, raw_cpio) = decompress(&data)?;
+            let entries = parse_cpio(&raw_cpio)?;
+            let info = RawRamdiskInspectInfo {
+                format: "ramdisk".to_string(),
+                compressed_size: data.len(),
+                compression: fmt.as_str().to_string(),
+                uncompressed_size: raw_cpio.len(),
+                entries: entries.len(),
+                regular_files: entries.iter().filter(|e| e.is_regular()).count(),
+                directories: entries.iter().filter(|e| e.is_dir()).count(),
+                symlinks: entries.iter().filter(|e| e.is_symlink()).count(),
+                special_nodes: entries.iter().filter(|e| e.is_special_node()).count(),
+            };
+            if args.json {
+                let json = serde_json::to_string_pretty(&info).map_err(|e| {
+                    AmgError::InvalidImage(format!("failed to serialize ramdisk info: {e}"))
+                })?;
+                println!("{json}");
+            } else {
+                print_ramdisk_inspect(&args.image, &info);
+            }
+            Ok(())
+        }
+        Some(ImageKind::Misc) => {
+            let misc = MiscImage::parse(&data)?;
+            let info = misc.inspect_info();
+            if args.json {
+                let json = serde_json::to_string_pretty(&info).map_err(|e| {
+                    AmgError::InvalidImage(format!("failed to serialize misc info: {e}"))
+                })?;
+                println!("{json}");
+            } else {
+                print_misc_inspect(&args.image, &info);
+            }
+            Ok(())
+        }
+        Some(ImageKind::Dtbo) => {
+            let dtbo = DtboImage::parse(&data)?;
+            let mut info = dtbo.inspect_info();
+            info.avb = inspect_avb_footer(&data)?;
+            if args.json {
+                let json = serde_json::to_string_pretty(&info).map_err(|e| {
+                    AmgError::InvalidImage(format!("failed to serialize dtbo info: {e}"))
+                })?;
+                println!("{json}");
+            } else {
+                print_dtbo_inspect(&args.image, &info);
+            }
+            Ok(())
+        }
+        Some(ImageKind::Dtb) => {
+            let info = inspect_dtb_bytes(&data)?;
+            if args.json {
+                let json = serde_json::to_string_pretty(&info).map_err(|e| {
+                    AmgError::InvalidImage(format!("failed to serialize dtb info: {e}"))
+                })?;
+                println!("{json}");
+            } else {
+                print_dtb_inspect(&args.image, &info);
+            }
+            Ok(())
+        }
+        Some(ImageKind::Sparse) => {
+            let info = inspect_sparse_file(&args.image)?;
+            if args.json {
+                let json = serde_json::to_string_pretty(&info).map_err(|e| {
+                    AmgError::InvalidImage(format!("failed to serialize sparse info: {e}"))
+                })?;
+                println!("{json}");
+            } else {
+                print_sparse_inspect(&args.image, &info);
+            }
+            Ok(())
+        }
+        Some(ImageKind::Payload) => unreachable!("handled via streaming path above"),
         None => Err(AmgError::UnsupportedFormat(args.image)),
+    }
+}
+
+fn print_dtb_inspect(path: &Path, info: &DtbInspectInfo) {
+    println!("File:            {}", path.display());
+    println!("Format:          {}", info.format);
+    println!("Total Size:      {} bytes", info.total_size);
+    println!("DTB Count:       {}", info.dtb_count);
+    for e in &info.entries {
+        let model = e
+            .model
+            .as_deref()
+            .map(|m| format!(" model=\"{m}\""))
+            .unwrap_or_default();
+        let compat = if e.compatible.is_empty() {
+            String::new()
+        } else {
+            format!(" compatible={}", e.compatible.join(", "))
+        };
+        println!(
+            "  [{}] v{} offset={:#x} size={} bytes{}{}",
+            e.index, e.version, e.offset, e.size, model, compat
+        );
+    }
+}
+
+fn print_dtbo_inspect(path: &Path, info: &DtboInspectInfo) {
+    println!("File:            {}", path.display());
+    println!("Format:          {} (v{})", info.format, info.version);
+    println!("Page Size:       {} bytes", info.page_size);
+    println!("Total Size:      {} bytes", info.total_size);
+    println!("Entries:         {}", info.entry_count);
+    for e in &info.entries {
+        println!(
+            "  [{}] id={:#x} rev={:#x} offset={:#x} size={} bytes{}",
+            e.index,
+            e.id,
+            e.rev,
+            e.dt_offset,
+            e.dt_size,
+            if e.valid_fdt { " (FDT)" } else { "" }
+        );
+    }
+    if let Some(avb) = &info.avb {
+        print_avb_footer_summary(avb);
+    }
+}
+
+fn print_payload_inspect(path: &Path, info: &PayloadInspectInfo) {
+    println!("File:            {}", path.display());
+    println!(
+        "Format:          {} (v{}, minor={})",
+        info.format, info.version, info.minor_version
+    );
+    println!("Block Size:      {} bytes", info.block_size);
+    println!("Payload Size:    {} bytes", info.payload_size);
+    println!("Manifest Size:   {} bytes", info.manifest_size);
+    println!("Partitions ({}):", info.partitions.len());
+    for p in &info.partitions {
+        let hash_short = p
+            .sha256
+            .as_deref()
+            .map(|h| format!(" sha256={}...", &h[..h.len().min(12)]))
+            .unwrap_or_default();
+        println!(
+            "  - {:<20} {:>12} bytes ({} ops){}",
+            p.name, p.size, p.operations, hash_short
+        );
+    }
+}
+
+fn print_sparse_inspect(path: &Path, info: &SparseInspectInfo) {
+    let ratio = if info.logical_size > 0 {
+        (info.sparse_size as f64 / info.logical_size as f64) * 100.0
+    } else {
+        0.0
+    };
+    println!("File:            {}", path.display());
+    println!("Format:          {} (v{})", info.format, info.version);
+    println!("Block Size:      {} bytes", info.block_size);
+    println!(
+        "Logical Size:    {} bytes ({} blocks)",
+        info.logical_size, info.total_blocks
+    );
+    println!("Sparse Size:     {} bytes ({ratio:.1}%)", info.sparse_size);
+    println!(
+        "Chunks:          {} ({} RAW, {} FILL, {} DONT_CARE, {} CRC32)",
+        info.total_chunks,
+        info.raw_chunks,
+        info.fill_chunks,
+        info.dont_care_chunks,
+        info.crc32_chunks
+    );
+    if info.image_checksum != 0 {
+        println!("Image Checksum:  {:#010x}", info.image_checksum);
+    }
+}
+
+fn print_ramdisk_inspect(path: &Path, info: &RawRamdiskInspectInfo) {
+    println!("File:            {}", path.display());
+    println!("Format:          {}", info.format);
+    println!("Compression:     {}", info.compression);
+    println!("Compressed:      {} bytes", info.compressed_size);
+    println!("Uncompressed:    {} bytes", info.uncompressed_size);
+    println!(
+        "CPIO Entries:    {} ({} files, {} dirs, {} symlinks, {} special)",
+        info.entries, info.regular_files, info.directories, info.symlinks, info.special_nodes
+    );
+}
+
+fn print_misc_inspect(path: &Path, info: &MiscInspectInfo) {
+    println!("File:            {}", path.display());
+    println!("Format:          {}", info.format);
+    println!("Size:            {} bytes", info.size);
+    println!(
+        "BCB Command:     {}",
+        if info.bcb.command.is_empty() {
+            "(empty)"
+        } else {
+            &info.bcb.command
+        }
+    );
+    if !info.bcb.status.is_empty() {
+        println!("BCB Status:      {}", info.bcb.status);
+    }
+    if !info.bcb.recovery.is_empty() {
+        println!(
+            "BCB Recovery:    {}",
+            info.bcb.recovery.replace('\n', "\\n")
+        );
+    }
+    if !info.bcb.stage.is_empty() {
+        println!("BCB Stage:       {}", info.bcb.stage);
+    }
+    if let Some(bc) = &info.bootloader_control {
+        println!(
+            "BootControl:     v{} slot={} nb_slot={} recovery_tries={} merge_status={} crc32={:#010x} ({})",
+            bc.version,
+            bc.slot_suffix,
+            bc.nb_slot,
+            bc.recovery_tries_remaining,
+            bc.merge_status,
+            bc.crc32_le,
+            if bc.crc32_valid { "valid" } else { "INVALID" }
+        );
+    }
+    if let Some(mbc) = &info.misc_boot_control {
+        println!(
+            "MiscBootControl: v{} recovery_tries={} ({} slots)",
+            mbc.version,
+            mbc.recovery_tries_remaining,
+            mbc.slot_info.len()
+        );
+    }
+    if let Some(vab) = &info.virtual_ab {
+        println!(
+            "Virtual A/B:     v{} merge_status={} ({}) source_slot={}",
+            vab.version, vab.merge_status_name, vab.merge_status, vab.source_slot
+        );
     }
 }
 
@@ -182,6 +479,21 @@ fn print_boot_inspect(path: &Path, info: &BootInspectInfo) {
     }
     if let Some(ref avb) = info.avb {
         print_avb_footer_summary(avb);
+    }
+    if let Some(ref vb1) = info.vb1 {
+        let sig_status = match vb1.signature_valid {
+            Some(true) => "valid",
+            Some(false) => "INVALID",
+            None => "unverified",
+        };
+        println!(
+            "VB 1.0 Sig:      {} (target: {}, len: {}, sig: {}, cert_sha1: {})",
+            vb1.algorithm,
+            vb1.target,
+            vb1.authenticated_length,
+            sig_status,
+            &vb1.cert_sha1[..vb1.cert_sha1.len().min(12)]
+        );
     }
 }
 
@@ -400,11 +712,62 @@ fn log_pack_signing_status(avb_cfg: &AvbFooterConfig, key_path: Option<&Path>) -
 }
 
 fn run_unpack(args: UnpackArgs) -> Result<()> {
+    // Fast streaming path for potentially multi-GB Android sparse images.
+    if is_sparse_file(&args.image)? {
+        let source_name = args
+            .image
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("sparse");
+
+        prepare_clean_output_dir(&args.output)?;
+        let sparse_manifest = unpack_sparse_file(&args.image, source_name, &args.output)?;
+        let logical_size =
+            u64::from(sparse_manifest.total_blocks) * u64::from(sparse_manifest.block_size);
+        let manifest = AmgManifest::Sparse(sparse_manifest);
+        manifest.save(&args.output)?;
+
+        info!(
+            "Unpacked sparse ({} bytes raw) -> {}",
+            logical_size,
+            args.output.display()
+        );
+        return Ok(());
+    }
+    if is_payload_or_ota_zip_file(&args.image)? {
+        let source_name = args
+            .image
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("payload");
+
+        prepare_clean_output_dir(&args.output)?;
+        let payload_manifest =
+            unpack_payload_file(&args.image, source_name, &args.output, &args.partitions)?;
+        let part_count = payload_manifest.partitions.len();
+        let manifest = AmgManifest::Payload(payload_manifest);
+        manifest.save(&args.output)?;
+
+        info!(
+            "Unpacked OTA payload ({} partition(s)) -> {}",
+            part_count,
+            args.output.display()
+        );
+        return Ok(());
+    }
+
     let data = fs::read(&args.image)?;
-    match detect_image_kind(&data) {
+    match detect_image_kind_with_path(&data, Some(&args.image)) {
         Some(ImageKind::Boot | ImageKind::InitBoot) => {
             let image = BootImage::parse(&data)?;
             let avb_cfg = extract_avb_footer_config(&data)?;
+            let vb1_extracted = if avb_cfg.is_none() {
+                extract_vb1_config(&data, image.payload_end_offset())?
+            } else {
+                None
+            };
             let default_name = if image.is_init_boot() {
                 "init_boot"
             } else {
@@ -420,6 +783,10 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
             prepare_clean_output_dir(&args.output)?;
             let mut boot_manifest = image.unpack_to(source_name, &args.output)?;
             boot_manifest.avb = avb_cfg;
+            if let Some((vb1_cfg, cert_der)) = vb1_extracted {
+                fs::write(args.output.join(&vb1_cfg.cert_file), &cert_der)?;
+                boot_manifest.vb1 = Some(vb1_cfg);
+            }
             let manifest = AmgManifest::from_boot_image(&image, boot_manifest.clone());
             manifest.save(&args.output)?;
 
@@ -433,7 +800,16 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
                 image.header_version,
                 args.output.display()
             );
-            log_unpacked_avb_key(boot_manifest.avb.as_ref());
+            if let Some(vb1) = &boot_manifest.vb1 {
+                info!(
+                    "Signing key (VB 1.0, {}): target={}, cert_sha1={}",
+                    vb1.algorithm,
+                    vb1.target,
+                    &vb1.cert_sha1[..vb1.cert_sha1.len().min(12)]
+                );
+            } else {
+                log_unpacked_avb_key(boot_manifest.avb.as_ref());
+            }
             if !image.gki_signature.is_empty() {
                 for vb in parse_gki_signature_blobs(&image.gki_signature) {
                     let part = vb
@@ -503,15 +879,123 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
             );
             Ok(())
         }
+        Some(ImageKind::Ramdisk) => {
+            let source_name = args
+                .image
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ramdisk");
+
+            prepare_clean_output_dir(&args.output)?;
+            let ramdisk_dir = args.output.join("ramdisk");
+            let ramdisk_manifest = unpack_ramdisk(&data, &ramdisk_dir)?;
+            let raw_manifest = RawRamdiskManifest {
+                source_name: source_name.to_string(),
+                original_size: data.len(),
+                ramdisk: ramdisk_manifest.clone(),
+            };
+            let manifest = AmgManifest::Ramdisk(raw_manifest);
+            manifest.save(&args.output)?;
+
+            info!(
+                "Unpacked ramdisk ({}, {} entries) -> {}",
+                ramdisk_manifest.compression.as_str(),
+                ramdisk_manifest.entries.len(),
+                args.output.display()
+            );
+            Ok(())
+        }
+        Some(ImageKind::Misc) => {
+            let misc = MiscImage::parse(&data)?;
+            let source_name = args
+                .image
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("misc");
+
+            prepare_clean_output_dir(&args.output)?;
+            let misc_manifest = misc.unpack_to(source_name, &args.output)?;
+            let manifest = AmgManifest::Misc(misc_manifest);
+            manifest.save(&args.output)?;
+
+            info!(
+                "Unpacked misc ({} bytes, command='{}') -> {}",
+                data.len(),
+                misc.bcb.command,
+                args.output.display()
+            );
+            Ok(())
+        }
+        Some(ImageKind::Dtbo) => {
+            let dtbo = DtboImage::parse(&data)?;
+            let avb_cfg = extract_avb_footer_config(&data)?;
+            let source_name = args
+                .image
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("dtbo");
+
+            prepare_clean_output_dir(&args.output)?;
+            let mut dtbo_manifest = dtbo.unpack_to(source_name, &args.output)?;
+            dtbo_manifest.avb = avb_cfg;
+            let manifest = AmgManifest::Dtbo(dtbo_manifest.clone());
+            manifest.save(&args.output)?;
+
+            info!(
+                "Unpacked dtbo (v{}, {} entries) -> {}",
+                dtbo.version,
+                dtbo.entries.len(),
+                args.output.display()
+            );
+            log_unpacked_avb_key(dtbo_manifest.avb.as_ref());
+            Ok(())
+        }
+        Some(ImageKind::Dtb) => {
+            let source_name = args
+                .image
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("dtb");
+
+            prepare_clean_output_dir(&args.output)?;
+            let entries = unpack_dtb_blob(&data, &args.output, "dtb")?;
+            let count = entries.len();
+            let dtb_manifest = DtbManifest {
+                source_name: source_name.to_string(),
+                original_size: data.len(),
+                entries,
+            };
+            let manifest = AmgManifest::Dtb(dtb_manifest);
+            manifest.save(&args.output)?;
+
+            info!(
+                "Unpacked dtb ({count} DTB(s), decompiled to .dts) -> {}",
+                args.output.display()
+            );
+            Ok(())
+        }
+        Some(ImageKind::Sparse | ImageKind::Payload) => {
+            unreachable!("handled via streaming path above")
+        }
         None => Err(AmgError::UnsupportedFormat(args.image)),
     }
 }
 
 fn run_pack(args: PackArgs) -> Result<()> {
     let manifest = AmgManifest::load(&args.dir)?;
+    let default_ext = match &manifest {
+        AmgManifest::Dtb(_) => "dtb",
+        AmgManifest::Payload(p) if p.source_is_ota_zip => "zip",
+        AmgManifest::Payload(_) => "bin",
+        _ => "img",
+    };
     let out_path = args.output.unwrap_or_else(|| {
         args.dir
-            .join(format!("{}.repacked.img", manifest.source_name()))
+            .join(format!("{}.repacked.{default_ext}", manifest.source_name()))
     });
 
     if let Some(parent) = out_path.parent() {
@@ -522,14 +1006,43 @@ fn run_pack(args: PackArgs) -> Result<()> {
 
     match &manifest {
         AmgManifest::Boot(boot_manifest) | AmgManifest::InitBoot(boot_manifest) => {
-            let image = BootImage::pack_from(&args.dir, boot_manifest)?;
+            let mut image = BootImage::pack_from(&args.dir, boot_manifest)?;
+            if image.resign_v4_signatures(args.key.as_deref())? {
+                info!("Re-signed embedded boot v4 GKI boot_signature (16 KiB)");
+            }
             let raw_bytes = image.to_bytes()?;
-            let final_bytes = match &boot_manifest.avb {
-                Some(avb_cfg) => {
-                    log_pack_signing_status(avb_cfg, args.key.as_deref())?;
-                    append_hash_footer(&raw_bytes, avb_cfg, args.key.as_deref())?
+            let (final_bytes, sig_note) = if let Some(avb_cfg) = &boot_manifest.avb {
+                log_pack_signing_status(avb_cfg, args.key.as_deref())?;
+                (
+                    append_hash_footer(&raw_bytes, avb_cfg, args.key.as_deref())?,
+                    ", AVB signed",
+                )
+            } else if let Some(vb1_cfg) = &boot_manifest.vb1 {
+                let cert_path = args.dir.join(&vb1_cfg.cert_file);
+                let orig_cert = fs::read(&cert_path).ok();
+                let (signed, matched) = append_vb1_signature(
+                    &raw_bytes,
+                    vb1_cfg,
+                    orig_cert.as_deref(),
+                    args.key.as_deref(),
+                )?;
+                if matched {
+                    info!("VB 1.0 re-signed with matching key (target={})", vb1_cfg.target);
+                } else if args.key.is_none() {
+                    warn!(
+                        "Original VB 1.0 private key is NOT available (original cert_sha1: {}). \
+                         Re-signed with fallback AOSP testkey_rsa2048. Pass `--key <PEM>` if you have the original private key.",
+                        &vb1_cfg.cert_sha1[..vb1_cfg.cert_sha1.len().min(12)]
+                    );
+                } else {
+                    warn!(
+                        "VB 1.0 signed with custom key differing from original certificate (cert_sha1: {}).",
+                        &vb1_cfg.cert_sha1[..vb1_cfg.cert_sha1.len().min(12)]
+                    );
                 }
-                None => raw_bytes,
+                (signed, ", VB 1.0 signed")
+            } else {
+                (raw_bytes, "")
             };
             fs::write(&out_path, &final_bytes)?;
 
@@ -542,11 +1055,7 @@ fn run_pack(args: PackArgs) -> Result<()> {
                 },
                 image.header_version,
                 final_bytes.len(),
-                if boot_manifest.avb.is_some() {
-                    ", AVB signed"
-                } else {
-                    ""
-                },
+                sig_note,
                 out_path.display()
             );
             Ok(())
@@ -607,7 +1116,7 @@ fn run_pack(args: PackArgs) -> Result<()> {
                 }
             }
 
-            let vb = VbmetaImage::from_manifest(vb_manifest)?;
+            let vb = VbmetaImage::from_manifest_in_dir(vb_manifest, Some(&args.dir))?;
             let mut signed = vb.build_and_sign(args.key.as_deref())?;
             if signed.len() < vb_manifest.original_size as usize {
                 signed.resize(vb_manifest.original_size as usize, 0);
@@ -620,6 +1129,119 @@ fn run_pack(args: PackArgs) -> Result<()> {
                 vb_manifest.algorithm.as_str(),
                 out_path.display()
             );
+            Ok(())
+        }
+        AmgManifest::Ramdisk(raw_manifest) => {
+            let ramdisk_dir = args.dir.join("ramdisk");
+            let packed = pack_ramdisk(&ramdisk_dir, &raw_manifest.ramdisk)?;
+            fs::write(&out_path, &packed)?;
+
+            info!(
+                "Packed ramdisk ({}, {} bytes) -> {}",
+                raw_manifest.ramdisk.compression.as_str(),
+                packed.len(),
+                out_path.display()
+            );
+            Ok(())
+        }
+        AmgManifest::Misc(misc_manifest) => {
+            let packed = MiscImage::pack_from(&args.dir, misc_manifest)?;
+            fs::write(&out_path, &packed)?;
+
+            info!(
+                "Packed misc ({} bytes, command='{}') -> {}",
+                packed.len(),
+                misc_manifest.bcb.command,
+                out_path.display()
+            );
+            Ok(())
+        }
+        AmgManifest::Sparse(sparse_manifest) => {
+            let summary = pack_sparse_file(&args.dir, sparse_manifest, &out_path)?;
+            info!(
+                "Packed sparse ({} bytes sparse / {} bytes raw, {} chunks) -> {}",
+                summary.sparse_size,
+                summary.logical_size,
+                summary.total_chunks,
+                out_path.display()
+            );
+            Ok(())
+        }
+        AmgManifest::Dtbo(dtbo_manifest) => {
+            let raw_bytes = DtboImage::pack_from(&args.dir, dtbo_manifest)?;
+            let final_bytes = match &dtbo_manifest.avb {
+                Some(avb_cfg) => {
+                    log_pack_signing_status(avb_cfg, args.key.as_deref())?;
+                    append_hash_footer(&raw_bytes, avb_cfg, args.key.as_deref())?
+                }
+                None => raw_bytes,
+            };
+            fs::write(&out_path, &final_bytes)?;
+
+            info!(
+                "Packed dtbo (v{}, {} bytes{}) -> {}",
+                dtbo_manifest.version,
+                final_bytes.len(),
+                if dtbo_manifest.avb.is_some() {
+                    ", AVB signed"
+                } else {
+                    ""
+                },
+                out_path.display()
+            );
+            Ok(())
+        }
+        AmgManifest::Dtb(dtb_manifest) => {
+            let packed = pack_dtb_blob(&args.dir, &dtb_manifest.entries)?;
+            fs::write(&out_path, &packed)?;
+
+            info!(
+                "Packed dtb ({} DTB(s), {} bytes) -> {}",
+                dtb_manifest.entries.len(),
+                packed.len(),
+                out_path.display()
+            );
+            Ok(())
+        }
+        AmgManifest::Payload(payload_manifest) => {
+            let output_is_zip = out_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+            if output_is_zip {
+                let summary = pack_ota_zip_file(
+                    &args.dir,
+                    payload_manifest,
+                    &out_path,
+                    args.key.as_deref(),
+                )?;
+                info!(
+                    "Packed OTA zip ({} partition(s), {} bytes, payload @ {} [4096-aligned]{}) -> {}",
+                    summary.partition_count,
+                    summary.zip_size,
+                    summary.payload_offset,
+                    if summary.signed {
+                        ", payload RSA + ZIP PKCS#7 signed"
+                    } else {
+                        ""
+                    },
+                    out_path.display()
+                );
+            } else {
+                let summary = pack_payload_file(
+                    &args.dir,
+                    payload_manifest,
+                    &out_path,
+                    args.key.as_deref(),
+                )?;
+                info!(
+                    "Packed OTA payload ({} partition(s), {} bytes{}) -> {}",
+                    summary.partition_count,
+                    summary.payload_size,
+                    if summary.signed { ", RSA signed" } else { "" },
+                    out_path.display()
+                );
+            }
             Ok(())
         }
     }
@@ -648,9 +1270,99 @@ fn run_flash(args: FlashArgs) -> Result<()> {
 
 fn run_avb(args: AvbArgs) -> Result<()> {
     match args.command {
+        AvbCommands::Verify(v) => run_avb_verify(v),
         AvbCommands::DisableVerity(dv) => run_avb_disable_verity(dv),
         AvbCommands::Update(upd) => run_avb_update(upd),
+        AvbCommands::ExtractPublicKey(epk) => run_avb_extract_public_key(epk),
+        AvbCommands::EraseFooter(ef) => run_avb_erase_footer(ef),
+        AvbCommands::CertifyBoot(cb) => run_avb_certify_boot(cb),
     }
+}
+
+fn parse_partition_image_specs(specs: &[String]) -> Result<Vec<(String, PathBuf)>> {
+    let mut out = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let (part, path_str) = spec.split_once('=').ok_or_else(|| {
+            AmgError::InvalidArgument(format!(
+                "invalid --image mapping '{spec}' (expected <partition>=<path>, e.g. boot=boot_new.img)"
+            ))
+        })?;
+        let part = part.trim();
+        let path = PathBuf::from(path_str.trim());
+        if part.is_empty() || path.as_os_str().is_empty() {
+            return Err(AmgError::InvalidArgument(format!(
+                "invalid --image mapping '{spec}'"
+            )));
+        }
+        out.push((part.to_string(), path));
+    }
+    Ok(out)
+}
+
+fn print_avb_verify_report(report: &AvbVerifyReport) {
+    println!("Target:        {}", report.target);
+    println!("Mode:          {}", report.mode);
+    println!("Algorithm:     {}", report.algorithm);
+    println!(
+        "Signing Key:   {}",
+        format_key_line(&report.signing_key, report.public_key_sha1.as_deref())
+    );
+    println!(
+        "Signature:     {}",
+        if report.signature_ok { "VALID" } else { "INVALID" }
+    );
+    if let Some(matched) = report.expected_key_matched {
+        println!(
+            "Expected Key:  {}",
+            if matched { "MATCHED" } else { "MISMATCH" }
+        );
+    }
+    if !report.partitions.is_empty() {
+        println!("Partitions:");
+        for p in &report.partitions {
+            println!(
+                "  - [{}] {} ({}): {}",
+                if p.ok { "OK" } else { "FAIL" },
+                p.partition_name,
+                p.descriptor_type,
+                p.detail
+            );
+        }
+    }
+    println!(
+        "Result:        {}",
+        if report.verified { "VERIFIED" } else { "FAILED" }
+    );
+    for err in &report.errors {
+        eprintln!("  Error: {err}");
+    }
+}
+
+fn run_avb_verify(args: AvbVerifyArgs) -> Result<()> {
+    let part_images = parse_partition_image_specs(&args.images)?;
+    let report = verify_avb_image(
+        &args.image,
+        args.key.as_deref(),
+        &part_images,
+        args.follow_chain,
+    )?;
+
+    if args.json {
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|e| AmgError::Avb(format!("failed to serialize verify report: {e}")))?;
+        println!("{json}");
+    } else {
+        print_avb_verify_report(&report);
+    }
+
+    if !report.verified {
+        return Err(AmgError::Avb(format!(
+            "AVB verification failed for {}: {}",
+            args.image.display(),
+            report.errors.join("; ")
+        )));
+    }
+    Ok(())
 }
 
 fn run_avb_disable_verity(args: DisableVerityArgs) -> Result<()> {
@@ -672,23 +1384,12 @@ fn run_avb_disable_verity(args: DisableVerityArgs) -> Result<()> {
 
 fn run_avb_update(args: AvbUpdateArgs) -> Result<()> {
     let vbmeta_bytes = fs::read(&args.vbmeta)?;
-    let mut updates: Vec<(String, Vec<u8>)> = Vec::with_capacity(args.images.len());
+    let specs = parse_partition_image_specs(&args.images)?;
+    let mut updates: Vec<(String, Vec<u8>)> = Vec::with_capacity(specs.len());
 
-    for spec in &args.images {
-        let (part, path_str) = spec.split_once('=').ok_or_else(|| {
-            AmgError::InvalidArgument(format!(
-                "invalid --image mapping '{spec}' (expected <partition>=<path>, e.g. boot=boot_new.img)"
-            ))
-        })?;
-        let part = part.trim();
-        let path = PathBuf::from(path_str.trim());
-        if part.is_empty() || path.as_os_str().is_empty() {
-            return Err(AmgError::InvalidArgument(format!(
-                "invalid --image mapping '{spec}'"
-            )));
-        }
+    for (part, path) in specs {
         let img_bytes = fs::read(&path)?;
-        updates.push((part.to_string(), img_bytes));
+        updates.push((part, img_bytes));
     }
 
     let updated = update_vbmeta_hashes(&vbmeta_bytes, &updates, args.key.as_deref())?;
@@ -702,6 +1403,73 @@ fn run_avb_update(args: AvbUpdateArgs) -> Result<()> {
         "Updated {} partition descriptor(s) in vbmeta ({} bytes) -> {}",
         updates.len(),
         updated.len(),
+        args.output.display()
+    );
+    Ok(())
+}
+
+fn run_avb_extract_public_key(args: AvbExtractPubkeyArgs) -> Result<()> {
+    let pubkey = load_avb_public_key_from_path(&args.input)?;
+    if let Some(parent) = args.output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(&args.output, &pubkey)?;
+    info!(
+        "Extracted AVB public key ({} bytes) -> {}",
+        pubkey.len(),
+        args.output.display()
+    );
+    Ok(())
+}
+
+fn run_avb_erase_footer(args: AvbEraseFooterArgs) -> Result<()> {
+    let data = fs::read(&args.image)?;
+    let stripped = erase_avb_footer(&data)?;
+    if let Some(parent) = args.output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(&args.output, &stripped)?;
+    info!(
+        "Erased AVB footer ({} -> {} bytes) -> {}",
+        data.len(),
+        stripped.len(),
+        args.output.display()
+    );
+    Ok(())
+}
+
+fn run_avb_certify_boot(args: AvbCertifyBootArgs) -> Result<()> {
+    let data = fs::read(&args.boot)?;
+    let mut props = Vec::with_capacity(args.props.len());
+    for spec in &args.props {
+        let (k, v) = spec.split_once('=').ok_or_else(|| {
+            AmgError::InvalidArgument(format!(
+                "invalid --prop '{spec}' (expected KEY=VALUE)"
+            ))
+        })?;
+        let k = k.trim();
+        if k.is_empty() {
+            return Err(AmgError::InvalidArgument(format!(
+                "invalid --prop '{spec}': empty key"
+            )));
+        }
+        props.push((k.to_string(), v.to_string()));
+    }
+
+    let certified = certify_boot_v4_image(&data, args.key.as_deref(), &props, None)?;
+    if let Some(parent) = args.output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(&args.output, &certified)?;
+    info!(
+        "Certified boot v4 image ({} bytes, 16 KiB GKI boot_signature) -> {}",
+        certified.len(),
         args.output.display()
     );
     Ok(())
@@ -799,6 +1567,7 @@ mod tests {
         run_unpack(UnpackArgs {
             image: img_path,
             output: out_dir.clone(),
+            partitions: Vec::new(),
         })
         .unwrap();
 
@@ -957,6 +1726,7 @@ mod tests {
         run_unpack(UnpackArgs {
             image: img_path,
             output: out_dir.clone(),
+            partitions: Vec::new(),
         })
         .unwrap();
         assert!(out_dir.join("amg.json").exists());
@@ -1028,6 +1798,7 @@ mod tests {
         run_unpack(UnpackArgs {
             image: img_path.clone(),
             output: out_dir.clone(),
+            partitions: Vec::new(),
         })
         .unwrap();
         fs::write(out_dir.join("stale_root.txt"), b"old").unwrap();
@@ -1037,6 +1808,7 @@ mod tests {
         run_unpack(UnpackArgs {
             image: img_path,
             output: out_dir.clone(),
+            partitions: Vec::new(),
         })
         .unwrap();
         assert!(!out_dir.join("stale_root.txt").exists());
@@ -1086,6 +1858,7 @@ mod tests {
         run_unpack(UnpackArgs {
             image: vb_path,
             output: out_dir.clone(),
+            partitions: Vec::new(),
         })
         .unwrap();
         assert!(out_dir.join("amg.json").exists());
@@ -1099,5 +1872,157 @@ mod tests {
 
         let repacked = fs::read(out_dir.join("vbmeta.repacked.img")).unwrap();
         assert_eq!(repacked, orig_bytes);
+    }
+
+    #[test]
+    fn cli_raw_ramdisk_inspect_unpack_pack_zero_diff() {
+        let entries = vec![CpioEntry {
+            path: "init".to_string(),
+            ino: 100,
+            mode: S_IFREG | 0o750,
+            uid: 0,
+            gid: 2000,
+            nlink: 1,
+            mtime: 0,
+            devmajor: 0,
+            devminor: 0,
+            rdevmajor: 0,
+            rdevminor: 0,
+            data: b"#!/system/bin/sh\necho raw_ramdisk\n".to_vec(),
+        }];
+        let raw_cpio = write_cpio(&entries).unwrap();
+        let orig_lz4 = compress(&raw_cpio, CompressionFormat::Lz4Legacy).unwrap();
+
+        let tmp = TempDir::new().unwrap();
+        let img_path = tmp.path().join("ramdisk.img");
+        let out_dir = tmp.path().join("out");
+        fs::write(&img_path, &orig_lz4).unwrap();
+
+        run_inspect(InspectArgs {
+            image: img_path.clone(),
+            json: true,
+        })
+        .unwrap();
+
+        run_unpack(UnpackArgs {
+            image: img_path,
+            output: out_dir.clone(),
+            partitions: Vec::new(),
+        })
+        .unwrap();
+        assert!(out_dir.join("amg.json").exists());
+        assert_eq!(
+            fs::read_to_string(out_dir.join("ramdisk/init")).unwrap(),
+            "#!/system/bin/sh\necho raw_ramdisk\n"
+        );
+
+        run_pack(PackArgs {
+            dir: out_dir.clone(),
+            output: None,
+            key: None,
+        })
+        .unwrap();
+        let repacked = fs::read(out_dir.join("ramdisk.repacked.img")).unwrap();
+        assert_eq!(repacked, orig_lz4);
+    }
+
+    #[test]
+    fn cli_misc_inspect_unpack_edit_pack_zero_diff() {
+        let mut orig = vec![0u8; 4096];
+        orig[0..13].copy_from_slice(b"boot-recovery");
+
+        let tmp = TempDir::new().unwrap();
+        let img_path = tmp.path().join("misc.img");
+        let out_dir = tmp.path().join("out");
+        fs::write(&img_path, &orig).unwrap();
+
+        run_inspect(InspectArgs {
+            image: img_path.clone(),
+            json: true,
+        })
+        .unwrap();
+
+        run_unpack(UnpackArgs {
+            image: img_path,
+            output: out_dir.clone(),
+            partitions: Vec::new(),
+        })
+        .unwrap();
+        assert!(out_dir.join("amg.json").exists());
+        assert!(out_dir.join("misc.bin").exists());
+        assert!(out_dir.join("misc_samples.json").exists());
+
+        run_pack(PackArgs {
+            dir: out_dir.clone(),
+            output: None,
+            key: None,
+        })
+        .unwrap();
+        let repacked = fs::read(out_dir.join("misc.repacked.img")).unwrap();
+        assert_eq!(repacked, orig);
+
+        // Verify all-zero blank misc.img detected via filename fallback.
+        let blank_named = tmp.path().join("misc.img");
+        let blank = vec![0u8; 4096];
+        fs::write(&blank_named, &blank).unwrap();
+        assert_eq!(
+            detect_image_kind_with_path(&blank, Some(&blank_named)),
+            Some(ImageKind::Misc)
+        );
+    }
+
+    #[test]
+    fn cli_sparse_inspect_unpack_pack_zero_diff() {
+        use crate::format::sparse::SparseManifest;
+
+        let tmp = TempDir::new().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let blk = 4096usize;
+        let mut raw = vec![0u8; 4 * blk];
+        raw[0..8].copy_from_slice(b"EXT4DATA");
+        raw[3 * blk..3 * blk + 8].copy_from_slice(b"TAILMARK");
+        fs::write(src_dir.join("system.raw.img"), &raw).unwrap();
+
+        let seed = SparseManifest {
+            source_name: "system".to_string(),
+            raw_file: "system.raw.img".to_string(),
+            major_version: 1,
+            minor_version: 0,
+            block_size: blk as u32,
+            total_blocks: 4,
+            original_sparse_size: 0,
+            has_crc32_chunk: false,
+        };
+        let sparse_path = tmp.path().join("system.img");
+        pack_sparse_file(&src_dir, &seed, &sparse_path).unwrap();
+
+        run_inspect(InspectArgs {
+            image: sparse_path.clone(),
+            json: true,
+        })
+        .unwrap();
+
+        let out_dir = tmp.path().join("out");
+        run_unpack(UnpackArgs {
+            image: sparse_path.clone(),
+            output: out_dir.clone(),
+            partitions: Vec::new(),
+        })
+        .unwrap();
+        assert!(out_dir.join("amg.json").exists());
+        assert_eq!(fs::read(out_dir.join("system.raw.img")).unwrap(), raw);
+
+        run_pack(PackArgs {
+            dir: out_dir.clone(),
+            output: None,
+            key: None,
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(out_dir.join("system.repacked.img")).unwrap(),
+            fs::read(&sparse_path).unwrap()
+        );
     }
 }

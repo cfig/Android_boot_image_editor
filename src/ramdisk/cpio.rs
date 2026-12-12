@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -61,16 +61,35 @@ impl CpioEntry {
     }
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Serializable per-entry metadata stored in `amg.json` so permissions, ownership,
-/// symlinks, and device nodes survive unpack -> edit -> repack without root privileges.
+/// symlinks, device nodes, and original archive layout survive unpack -> edit -> repack
+/// without root privileges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpioEntryMeta {
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ino: Option<u32>,
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nlink: Option<u32>,
     #[serde(default)]
     pub mtime: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub devmajor: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub devminor: u32,
     #[serde(default)]
     pub rdevmajor: u32,
     #[serde(default)]
@@ -87,6 +106,41 @@ impl CpioEntryMeta {
     pub fn is_special_node(&self) -> bool {
         matches!(self.file_type(), S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK)
     }
+
+    pub fn wire_path(&self) -> &str {
+        self.raw_path.as_deref().unwrap_or(&self.path)
+    }
+}
+
+/// Intermediate `TRAILER!!!` boundary inside a concatenated CPIO archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpioTrailerBreak {
+    pub after_entry_index: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub pad_bytes: usize,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub ino: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub mode: u32,
+}
+
+/// Wire-format options for lossless CPIO repacking.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CpioWriteOptions {
+    pub uppercase_hex: bool,
+    pub pad_block_size: usize,
+    pub trailing_nul_bytes: usize,
+    pub trailer_ino: u32,
+    pub trailer_mode: u32,
+    pub trailer_breaks: Vec<CpioTrailerBreak>,
+}
+
+/// Full result of parsing a CPIO archive including wire-format layout metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCpio {
+    pub entries: Vec<CpioEntry>,
+    pub raw_paths: Vec<Option<String>>,
+    pub options: CpioWriteOptions,
 }
 
 /// Align `offset` up to the next 4-byte boundary.
@@ -139,7 +193,21 @@ pub fn normalize_cpio_path(raw: &str) -> Result<Option<String>> {
 ///
 /// Supports concatenated CPIO archives separated by zero padding (used by Linux initramfs).
 pub fn parse_cpio(data: &[u8]) -> Result<Vec<CpioEntry>> {
+    Ok(parse_cpio_archive(data)?.entries)
+}
+
+/// Parse a CPIO `newc`/`crc` archive buffer along with its exact wire-format layout
+/// (hex case, raw entry names, intermediate `TRAILER!!!` breaks, and trailing padding).
+pub fn parse_cpio_archive(data: &[u8]) -> Result<ParsedCpio> {
     let mut entries = Vec::new();
+    let mut raw_paths = Vec::new();
+    let mut trailer_breaks = Vec::new();
+    let mut uppercase_hex = false;
+    let mut checked_hex = false;
+    let mut pad_block_size = 0usize;
+    let mut trailing_nul_bytes = 0usize;
+    let mut trailer_ino = 0u32;
+    let mut trailer_mode = 0u32;
     let mut pos = 0usize;
 
     while pos < data.len() {
@@ -164,6 +232,15 @@ pub fn parse_cpio(data: &[u8]) -> Result<Vec<CpioEntry>> {
                 "invalid CPIO magic at offset {pos}: {:02x?}",
                 magic
             )));
+        }
+
+        if !checked_hex {
+            if hdr[6..102].iter().any(|b| matches!(b, b'A'..=b'F')) {
+                uppercase_hex = true;
+                checked_hex = true;
+            } else if hdr[6..102].iter().any(|b| matches!(b, b'a'..=b'f')) {
+                checked_hex = true;
+            }
         }
 
         let ino = parse_hex_u32(&hdr[6..14], "ino")?;
@@ -207,13 +284,44 @@ pub fn parse_cpio(data: &[u8]) -> Result<Vec<CpioEntry>> {
         pos = data_start + align4(filesize);
 
         if name_str == CPIO_TRAILER {
-            // Continue scanning in case another concatenated CPIO archive follows.
+            let nul_start = pos;
+            while pos < data.len() && data[pos] == 0 {
+                pos += 1;
+            }
+            let nul_count = pos - nul_start;
+            if pos < data.len() {
+                // Another concatenated CPIO archive follows.
+                trailer_breaks.push(CpioTrailerBreak {
+                    after_entry_index: entries.len(),
+                    pad_bytes: nul_count,
+                    ino,
+                    mode,
+                });
+            } else {
+                trailer_ino = ino;
+                trailer_mode = mode;
+                if nul_count > 0 {
+                    if data.len() % 512 == 0 && nul_count < 512 {
+                        pad_block_size = 512;
+                    } else if data.len() % 256 == 0 && nul_count < 256 {
+                        pad_block_size = 256;
+                    } else {
+                        trailing_nul_bytes = nul_count;
+                    }
+                }
+            }
             continue;
         }
 
         let Some(norm_path) = normalize_cpio_path(name_str)? else {
             // Skip root "." entry itself.
             continue;
+        };
+
+        let raw_path = if name_str != norm_path {
+            Some(name_str.to_string())
+        } else {
+            None
         };
 
         entries.push(CpioEntry {
@@ -230,24 +338,39 @@ pub fn parse_cpio(data: &[u8]) -> Result<Vec<CpioEntry>> {
             rdevminor,
             data: data[data_start..data_end].to_vec(),
         });
+        raw_paths.push(raw_path);
     }
 
-    Ok(entries)
+    Ok(ParsedCpio {
+        entries,
+        raw_paths,
+        options: CpioWriteOptions {
+            uppercase_hex,
+            pad_block_size,
+            trailing_nul_bytes,
+            trailer_ino,
+            trailer_mode,
+            trailer_breaks,
+        },
+    })
 }
 
 /// Serialize a list of `CpioEntry` items into a canonical CPIO `newc` (`070701`) archive.
 pub fn write_cpio(entries: &[CpioEntry]) -> Result<Vec<u8>> {
+    write_cpio_with_options(entries, &CpioWriteOptions::default())
+}
+
+/// Serialize `entries` into a CPIO `newc` (`070701`) archive honoring exact wire-format options
+/// (hex case, intermediate `TRAILER!!!` breaks, and trailing NUL padding).
+pub fn write_cpio_with_options(
+    entries: &[CpioEntry],
+    options: &CpioWriteOptions,
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-
-    for entry in entries {
-        write_cpio_record(&mut out, entry)?;
-    }
-
-    // Append TRAILER!!! record.
-    let trailer = CpioEntry {
+    let make_trailer = |ino: u32, mode: u32| CpioEntry {
         path: CPIO_TRAILER.to_string(),
-        ino: 0,
-        mode: 0,
+        ino,
+        mode,
         uid: 0,
         gid: 0,
         nlink: 1,
@@ -258,34 +381,81 @@ pub fn write_cpio(entries: &[CpioEntry]) -> Result<Vec<u8>> {
         rdevminor: 0,
         data: Vec::new(),
     };
-    write_cpio_record(&mut out, &trailer)?;
+
+    let mut break_idx = 0usize;
+    for (idx, entry) in entries.iter().enumerate() {
+        while break_idx < options.trailer_breaks.len()
+            && options.trailer_breaks[break_idx].after_entry_index == idx
+        {
+            let brk = &options.trailer_breaks[break_idx];
+            let mid_trailer = make_trailer(brk.ino, brk.mode);
+            write_cpio_record(&mut out, &mid_trailer, options.uppercase_hex)?;
+            if brk.pad_bytes > 0 {
+                out.resize(out.len() + brk.pad_bytes, 0);
+            }
+            break_idx += 1;
+        }
+        write_cpio_record(&mut out, entry, options.uppercase_hex)?;
+    }
+
+    // Append final TRAILER!!! record.
+    let final_trailer = make_trailer(options.trailer_ino, options.trailer_mode);
+    write_cpio_record(&mut out, &final_trailer, options.uppercase_hex)?;
+
+    if options.pad_block_size > 0 {
+        let rem = out.len() % options.pad_block_size;
+        if rem != 0 {
+            out.resize(out.len() + (options.pad_block_size - rem), 0);
+        }
+    } else if options.trailing_nul_bytes > 0 {
+        out.resize(out.len() + options.trailing_nul_bytes, 0);
+    }
 
     Ok(out)
 }
 
-fn write_cpio_record(out: &mut Vec<u8>, entry: &CpioEntry) -> Result<()> {
+fn write_cpio_record(out: &mut Vec<u8>, entry: &CpioEntry, uppercase_hex: bool) -> Result<()> {
     let name_bytes = entry.path.as_bytes();
     let namesize = u32::try_from(name_bytes.len() + 1)
         .map_err(|_| AmgError::Cpio("entry path too long".to_string()))?;
     let filesize = u32::try_from(entry.data.len())
         .map_err(|_| AmgError::Cpio("entry data exceeds 4 GiB CPIO limit".to_string()))?;
 
-    let header = format!(
-        "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
-        entry.ino,
-        entry.mode,
-        entry.uid,
-        entry.gid,
-        entry.nlink,
-        entry.mtime,
-        filesize,
-        entry.devmajor,
-        entry.devminor,
-        entry.rdevmajor,
-        entry.rdevminor,
-        namesize,
-        0u32,
-    );
+    let header = if uppercase_hex {
+        format!(
+            "070701{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}",
+            entry.ino,
+            entry.mode,
+            entry.uid,
+            entry.gid,
+            entry.nlink,
+            entry.mtime,
+            filesize,
+            entry.devmajor,
+            entry.devminor,
+            entry.rdevmajor,
+            entry.rdevminor,
+            namesize,
+            0u32,
+        )
+    } else {
+        format!(
+            "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            entry.ino,
+            entry.mode,
+            entry.uid,
+            entry.gid,
+            entry.nlink,
+            entry.mtime,
+            filesize,
+            entry.devmajor,
+            entry.devminor,
+            entry.rdevmajor,
+            entry.rdevminor,
+            namesize,
+            0u32,
+        )
+    };
     debug_assert_eq!(header.len(), CPIO_HEADER_LEN);
 
     out.extend_from_slice(header.as_bytes());
@@ -308,11 +478,21 @@ fn write_cpio_record(out: &mut Vec<u8>, entry: &CpioEntry) -> Result<()> {
 
 /// Extract parsed CPIO entries into `out_dir`, returning metadata for lossless repacking.
 pub fn extract_entries(entries: &[CpioEntry], out_dir: &Path) -> Result<Vec<CpioEntryMeta>> {
+    extract_entries_with_raw(entries, &[], out_dir)
+}
+
+/// Extract parsed CPIO entries into `out_dir`, preserving optional raw wire paths and
+/// exact `ino`/`nlink`/`devmajor`/`devminor` metadata for byte-for-byte repacking.
+pub fn extract_entries_with_raw(
+    entries: &[CpioEntry],
+    raw_paths: &[Option<String>],
+    out_dir: &Path,
+) -> Result<Vec<CpioEntryMeta>> {
     fs::create_dir_all(out_dir)?;
 
     let mut metas = Vec::with_capacity(entries.len());
 
-    for entry in entries {
+    for (idx, entry) in entries.iter().enumerate() {
         let target = out_dir.join(&entry.path);
         let mut link_target = None;
 
@@ -355,10 +535,15 @@ pub fn extract_entries(entries: &[CpioEntry], out_dir: &Path) -> Result<Vec<Cpio
 
         metas.push(CpioEntryMeta {
             path: entry.path.clone(),
+            raw_path: raw_paths.get(idx).cloned().flatten(),
+            ino: Some(entry.ino),
             mode: entry.mode,
             uid: entry.uid,
             gid: entry.gid,
+            nlink: Some(entry.nlink),
             mtime: entry.mtime,
+            devmajor: entry.devmajor,
+            devminor: entry.devminor,
             rdevmajor: entry.rdevmajor,
             rdevminor: entry.rdevminor,
             link_target,
@@ -376,13 +561,37 @@ pub fn extract_entries(entries: &[CpioEntry], out_dir: &Path) -> Result<Vec<Cpio
     Ok(metas)
 }
 
-/// Build a canonical list of `CpioEntry` items by scanning `dir` and reconciling with `saved_meta`.
+enum DiskItem {
+    Dir { perm: u32 },
+    File { data: Vec<u8>, perm: u32 },
+    Symlink { target: Vec<u8> },
+}
+
+impl DiskItem {
+    fn is_dir(&self) -> bool {
+        matches!(self, Self::Dir { .. })
+    }
+}
+
+/// Build a `CpioEntry` list by scanning `dir` and reconciling with `saved_meta`.
 ///
-/// - Existing files/dirs/symlinks keep their original `uid`, `gid`, `mode`, `mtime` from `saved_meta`.
-/// - Newly created files/dirs/symlinks on disk are included with sensible defaults (`uid=0, gid=0`).
+/// - Existing files/dirs/symlinks keep their original order (including duplicate entries),
+///   `ino`, `nlink`, `uid`, `gid`, `mode`, `mtime`, `devmajor`, `devminor`, and `raw_path`.
+/// - Newly created files/dirs/symlinks on disk are appended in sorted order with sensible defaults.
 /// - Deleted files/dirs/symlinks are omitted.
 /// - Special nodes (char/block devices, FIFOs, sockets) from `saved_meta` are preserved automatically.
 pub fn collect_entries(dir: &Path, saved_meta: &[CpioEntryMeta]) -> Result<Vec<CpioEntry>> {
+    let (entries, _) = collect_entries_with_breaks(dir, saved_meta, &[])?;
+    Ok(entries)
+}
+
+/// Like [`collect_entries`], also remapping intermediate `TRAILER!!!` break indices
+/// when entries are added or removed.
+pub fn collect_entries_with_breaks(
+    dir: &Path,
+    saved_meta: &[CpioEntryMeta],
+    original_breaks: &[CpioTrailerBreak],
+) -> Result<(Vec<CpioEntry>, Vec<CpioTrailerBreak>)> {
     if !dir.is_dir() {
         return Err(AmgError::InvalidArgument(format!(
             "ramdisk directory does not exist: {}",
@@ -390,66 +599,251 @@ pub fn collect_entries(dir: &Path, saved_meta: &[CpioEntryMeta]) -> Result<Vec<C
         )));
     }
 
-    let meta_map: HashMap<&str, &CpioEntryMeta> =
-        saved_meta.iter().map(|m| (m.path.as_str(), m)).collect();
+    let mut disk_map: BTreeMap<String, DiskItem> = BTreeMap::new();
+    walk_dir_items(dir, dir, &mut disk_map)?;
 
-    let mut disk_entries: BTreeMap<String, CpioEntry> = BTreeMap::new();
-    walk_dir(dir, dir, &meta_map, &mut disk_entries)?;
-
-    // Re-insert special nodes (e.g., dev/console, dev/null) that live only in metadata.
-    for meta in saved_meta {
-        if meta.is_special_node() && !disk_entries.contains_key(&meta.path) {
-            disk_entries.insert(
-                meta.path.clone(),
-                CpioEntry {
-                    path: meta.path.clone(),
-                    ino: 0,
-                    mode: meta.mode,
-                    uid: meta.uid,
-                    gid: meta.gid,
-                    nlink: 1,
-                    mtime: meta.mtime,
-                    devmajor: 0,
-                    devminor: 0,
-                    rdevmajor: meta.rdevmajor,
-                    rdevminor: meta.rdevminor,
-                    data: Vec::new(),
-                },
-            );
-        }
-    }
-
-    // Compute accurate nlink for directories (2 + direct subdirectories) and sequential ino.
+    // Precompute subdirectory counts for fallback nlink calculation (new dirs or legacy manifests).
     let mut subdir_counts: HashMap<String, u32> = HashMap::new();
-    for entry in disk_entries.values() {
-        if entry.is_dir() {
-            if let Some((parent, _)) = entry.path.rsplit_once('/') {
+    for (path, item) in &disk_map {
+        if item.is_dir() {
+            if let Some((parent, _)) = path.rsplit_once('/') {
                 *subdir_counts.entry(parent.to_string()).or_insert(0) += 1;
             }
         }
     }
 
-    let mut result = Vec::with_capacity(disk_entries.len());
-    let mut next_ino: u32 = 300_000;
-    for (_, mut entry) in disk_entries {
-        entry.ino = next_ino;
-        next_ino += 1;
-        entry.nlink = if entry.is_dir() {
-            2 + subdir_counts.get(&entry.path).copied().unwrap_or(0)
-        } else {
-            1
+    let mut next_ino: u32 = saved_meta
+        .iter()
+        .filter_map(|m| m.ino)
+        .max()
+        .map(|m| m.saturating_add(1))
+        .unwrap_or(300_000);
+
+    let mut result: Vec<CpioEntry> = Vec::with_capacity(saved_meta.len() + 8);
+    let mut adjusted_breaks: Vec<CpioTrailerBreak> = Vec::with_capacity(original_breaks.len());
+    let mut consumed: HashSet<String> = HashSet::new();
+    let mut break_cursor = 0usize;
+
+    // Pass 1: emit surviving entries from `saved_meta` in their exact original order.
+    for (orig_idx, meta) in saved_meta.iter().enumerate() {
+        while break_cursor < original_breaks.len()
+            && original_breaks[break_cursor].after_entry_index == orig_idx
+        {
+            adjusted_breaks.push(CpioTrailerBreak {
+                after_entry_index: result.len(),
+                pad_bytes: original_breaks[break_cursor].pad_bytes,
+                ino: original_breaks[break_cursor].ino,
+                mode: original_breaks[break_cursor].mode,
+            });
+            break_cursor += 1;
+        }
+
+        if meta.is_special_node() {
+            let ino = meta.ino.unwrap_or_else(|| {
+                let v = next_ino;
+                next_ino = next_ino.saturating_add(1);
+                v
+            });
+            result.push(CpioEntry {
+                path: meta.wire_path().to_string(),
+                ino,
+                mode: meta.mode,
+                uid: meta.uid,
+                gid: meta.gid,
+                nlink: meta.nlink.unwrap_or(1),
+                mtime: meta.mtime,
+                devmajor: meta.devmajor,
+                devminor: meta.devminor,
+                rdevmajor: meta.rdevmajor,
+                rdevminor: meta.rdevminor,
+                data: Vec::new(),
+            });
+            continue;
+        }
+
+        let Some(disk_item) = disk_map.get(&meta.path) else {
+            // Deleted on disk by user.
+            continue;
         };
-        result.push(entry);
+
+        consumed.insert(meta.path.clone());
+        let ino = meta.ino.unwrap_or_else(|| {
+            let v = next_ino;
+            next_ino = next_ino.saturating_add(1);
+            v
+        });
+
+        match (disk_item, meta.file_type()) {
+            (DiskItem::File { data, .. }, S_IFREG) => {
+                result.push(CpioEntry {
+                    path: meta.wire_path().to_string(),
+                    ino,
+                    mode: meta.mode,
+                    uid: meta.uid,
+                    gid: meta.gid,
+                    nlink: meta.nlink.unwrap_or(1),
+                    mtime: meta.mtime,
+                    devmajor: meta.devmajor,
+                    devminor: meta.devminor,
+                    rdevmajor: meta.rdevmajor,
+                    rdevminor: meta.rdevminor,
+                    data: data.clone(),
+                });
+            }
+            (DiskItem::Dir { .. }, S_IFDIR) => {
+                let nlink = meta
+                    .nlink
+                    .unwrap_or_else(|| 2 + subdir_counts.get(&meta.path).copied().unwrap_or(0));
+                result.push(CpioEntry {
+                    path: meta.wire_path().to_string(),
+                    ino,
+                    mode: meta.mode,
+                    uid: meta.uid,
+                    gid: meta.gid,
+                    nlink,
+                    mtime: meta.mtime,
+                    devmajor: meta.devmajor,
+                    devminor: meta.devminor,
+                    rdevmajor: meta.rdevmajor,
+                    rdevminor: meta.rdevminor,
+                    data: Vec::new(),
+                });
+            }
+            (DiskItem::Symlink { target }, S_IFLNK) => {
+                result.push(CpioEntry {
+                    path: meta.wire_path().to_string(),
+                    ino,
+                    mode: meta.mode,
+                    uid: meta.uid,
+                    gid: meta.gid,
+                    nlink: meta.nlink.unwrap_or(1),
+                    mtime: meta.mtime,
+                    devmajor: meta.devmajor,
+                    devminor: meta.devminor,
+                    rdevmajor: meta.rdevmajor,
+                    rdevminor: meta.rdevminor,
+                    data: target.clone(),
+                });
+            }
+            // Type changed on disk (e.g. file replaced by symlink); emit with new type defaults.
+            (DiskItem::File { data, perm }, _) => {
+                result.push(CpioEntry {
+                    path: meta.path.clone(),
+                    ino,
+                    mode: S_IFREG | *perm,
+                    uid: 0,
+                    gid: 0,
+                    nlink: 1,
+                    mtime: 0,
+                    devmajor: 0,
+                    devminor: 0,
+                    rdevmajor: 0,
+                    rdevminor: 0,
+                    data: data.clone(),
+                });
+            }
+            (DiskItem::Dir { perm }, _) => {
+                result.push(CpioEntry {
+                    path: meta.path.clone(),
+                    ino,
+                    mode: S_IFDIR | *perm,
+                    uid: 0,
+                    gid: 0,
+                    nlink: 2 + subdir_counts.get(&meta.path).copied().unwrap_or(0),
+                    mtime: 0,
+                    devmajor: 0,
+                    devminor: 0,
+                    rdevmajor: 0,
+                    rdevminor: 0,
+                    data: Vec::new(),
+                });
+            }
+            (DiskItem::Symlink { target }, _) => {
+                result.push(CpioEntry {
+                    path: meta.path.clone(),
+                    ino,
+                    mode: S_IFLNK | 0o777,
+                    uid: 0,
+                    gid: 0,
+                    nlink: 1,
+                    mtime: 0,
+                    devmajor: 0,
+                    devminor: 0,
+                    rdevmajor: 0,
+                    rdevminor: 0,
+                    data: target.clone(),
+                });
+            }
+        }
     }
 
-    Ok(result)
+    // Pass 2: append newly created files/dirs/symlinks not present in `saved_meta`.
+    for (path, item) in disk_map {
+        if consumed.contains(&path) {
+            continue;
+        }
+        let ino = next_ino;
+        next_ino = next_ino.saturating_add(1);
+        match item {
+            DiskItem::Dir { perm } => {
+                let nlink = 2 + subdir_counts.get(&path).copied().unwrap_or(0);
+                result.push(CpioEntry {
+                    path,
+                    ino,
+                    mode: S_IFDIR | perm,
+                    uid: 0,
+                    gid: 0,
+                    nlink,
+                    mtime: 0,
+                    devmajor: 0,
+                    devminor: 0,
+                    rdevmajor: 0,
+                    rdevminor: 0,
+                    data: Vec::new(),
+                });
+            }
+            DiskItem::File { data, perm } => {
+                result.push(CpioEntry {
+                    path,
+                    ino,
+                    mode: S_IFREG | perm,
+                    uid: 0,
+                    gid: 0,
+                    nlink: 1,
+                    mtime: 0,
+                    devmajor: 0,
+                    devminor: 0,
+                    rdevmajor: 0,
+                    rdevminor: 0,
+                    data,
+                });
+            }
+            DiskItem::Symlink { target } => {
+                result.push(CpioEntry {
+                    path,
+                    ino,
+                    mode: S_IFLNK | 0o777,
+                    uid: 0,
+                    gid: 0,
+                    nlink: 1,
+                    mtime: 0,
+                    devmajor: 0,
+                    devminor: 0,
+                    rdevmajor: 0,
+                    rdevminor: 0,
+                    data: target,
+                });
+            }
+        }
+    }
+
+    Ok((result, adjusted_breaks))
 }
 
-fn walk_dir(
+fn walk_dir_items(
     root: &Path,
     current: &Path,
-    meta_map: &HashMap<&str, &CpioEntryMeta>,
-    out: &mut BTreeMap<String, CpioEntry>,
+    out: &mut BTreeMap<String, DiskItem>,
 ) -> Result<()> {
     let mut children: Vec<PathBuf> = Vec::new();
     for item in fs::read_dir(current)? {
@@ -468,76 +862,29 @@ fn walk_dir(
             .join("/");
 
         let fs_meta = fs::symlink_metadata(&path)?;
-        let saved = meta_map.get(rel_str.as_str()).copied();
-
         if fs_meta.file_type().is_symlink() {
             let link_target = fs::read_link(&path)?;
-            let target_bytes = link_target.to_string_lossy().as_bytes().to_vec();
-            let (mode, uid, gid, mtime) = match saved {
-                Some(m) if (m.mode & S_IFMT) == S_IFLNK => (m.mode, m.uid, m.gid, m.mtime),
-                _ => (S_IFLNK | 0o777, 0, 0, 0),
-            };
             out.insert(
-                rel_str.clone(),
-                CpioEntry {
-                    path: rel_str,
-                    ino: 0,
-                    mode,
-                    uid,
-                    gid,
-                    nlink: 1,
-                    mtime,
-                    devmajor: 0,
-                    devminor: 0,
-                    rdevmajor: 0,
-                    rdevminor: 0,
-                    data: target_bytes,
+                rel_str,
+                DiskItem::Symlink {
+                    target: link_target.to_string_lossy().as_bytes().to_vec(),
                 },
             );
         } else if fs_meta.is_dir() {
-            let (mode, uid, gid, mtime) = match saved {
-                Some(m) if (m.mode & S_IFMT) == S_IFDIR => (m.mode, m.uid, m.gid, m.mtime),
-                _ => (S_IFDIR | default_dir_perm(&fs_meta), 0, 0, 0),
-            };
             out.insert(
-                rel_str.clone(),
-                CpioEntry {
-                    path: rel_str,
-                    ino: 0,
-                    mode,
-                    uid,
-                    gid,
-                    nlink: 2,
-                    mtime,
-                    devmajor: 0,
-                    devminor: 0,
-                    rdevmajor: 0,
-                    rdevminor: 0,
-                    data: Vec::new(),
+                rel_str,
+                DiskItem::Dir {
+                    perm: default_dir_perm(&fs_meta),
                 },
             );
-            walk_dir(root, &path, meta_map, out)?;
+            walk_dir_items(root, &path, out)?;
         } else if fs_meta.is_file() {
             let data = fs::read(&path)?;
-            let (mode, uid, gid, mtime) = match saved {
-                Some(m) if (m.mode & S_IFMT) == S_IFREG => (m.mode, m.uid, m.gid, m.mtime),
-                _ => (S_IFREG | default_file_perm(&fs_meta), 0, 0, 0),
-            };
             out.insert(
-                rel_str.clone(),
-                CpioEntry {
-                    path: rel_str,
-                    ino: 0,
-                    mode,
-                    uid,
-                    gid,
-                    nlink: 1,
-                    mtime,
-                    devmajor: 0,
-                    devminor: 0,
-                    rdevmajor: 0,
-                    rdevminor: 0,
+                rel_str,
+                DiskItem::File {
                     data,
+                    perm: default_file_perm(&fs_meta),
                 },
             );
         }
