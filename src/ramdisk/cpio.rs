@@ -313,9 +313,10 @@ pub fn parse_cpio_archive(data: &[u8]) -> Result<ParsedCpio> {
             continue;
         }
 
-        let Some(norm_path) = normalize_cpio_path(name_str)? else {
-            // Skip root "." entry itself.
-            continue;
+        let norm_path = match normalize_cpio_path(name_str)? {
+            Some(p) => p,
+            None if (mode & S_IFMT) == S_IFDIR => ".".to_string(),
+            None => continue,
         };
 
         let raw_path = if name_str != norm_path {
@@ -498,7 +499,9 @@ pub fn extract_entries_with_raw(
 
         match entry.file_type() {
             S_IFDIR => {
-                fs::create_dir_all(&target)?;
+                if entry.path != "." {
+                    fs::create_dir_all(&target)?;
+                }
             }
             S_IFREG => {
                 if let Some(parent) = target.parent() {
@@ -552,7 +555,7 @@ pub fn extract_entries_with_raw(
 
     // Apply directory permissions after children are created so read-only dirs don't block writes.
     for entry in entries.iter().rev() {
-        if entry.is_dir() {
+        if entry.is_dir() && entry.path != "." {
             let target = out_dir.join(&entry.path);
             apply_best_effort_permissions(&target, entry.mode, true);
         }
@@ -638,19 +641,20 @@ pub fn collect_entries_with_breaks(
             break_cursor += 1;
         }
 
-        if meta.is_special_node() {
+        if meta.is_special_node() || (meta.path == "." && meta.file_type() == S_IFDIR) {
             let ino = meta.ino.unwrap_or_else(|| {
                 let v = next_ino;
                 next_ino = next_ino.saturating_add(1);
                 v
             });
+            let default_nlink = if meta.file_type() == S_IFDIR { 2 } else { 1 };
             result.push(CpioEntry {
                 path: meta.wire_path().to_string(),
                 ino,
                 mode: meta.mode,
                 uid: meta.uid,
                 gid: meta.gid,
-                nlink: meta.nlink.unwrap_or(1),
+                nlink: meta.nlink.unwrap_or(default_nlink),
                 mtime: meta.mtime,
                 devmajor: meta.devmajor,
                 devminor: meta.devminor,
@@ -1133,5 +1137,60 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].path, "a.txt");
         assert_eq!(parsed[1].path, "b.txt");
+    }
+
+    /// Regression test for https://github.com/cfig/Android_boot_image_editor/issues/185:
+    /// CPIO archives produced by `find . | cpio -H newc -o` begin with a root `.` directory
+    /// entry. Ensure unpack + pack preserves `.` and its metadata byte-for-byte.
+    #[test]
+    fn issue_185_preserves_cpio_root_dot_entry_zero_diff() {
+        let orig_entries = vec![
+            CpioEntry {
+                path: ".".to_string(),
+                ino: 17055798,
+                mode: S_IFDIR | 0o775,
+                uid: 0,
+                gid: 0,
+                nlink: 29,
+                mtime: 1615195065,
+                devmajor: 8,
+                devminor: 51,
+                rdevmajor: 0,
+                rdevminor: 0,
+                data: Vec::new(),
+            },
+            CpioEntry {
+                path: "init".to_string(),
+                ino: 17055799,
+                mode: S_IFREG | 0o750,
+                uid: 0,
+                gid: 0,
+                nlink: 1,
+                mtime: 1615195065,
+                devmajor: 8,
+                devminor: 51,
+                rdevmajor: 0,
+                rdevminor: 0,
+                data: b"#!/bin/sh\n".to_vec(),
+            },
+        ];
+        let orig_cpio = write_cpio(&orig_entries).unwrap();
+        let parsed = parse_cpio_archive(&orig_cpio).unwrap();
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].path, ".");
+        assert_eq!(parsed.entries[0].ino, 17055798);
+        assert_eq!(parsed.entries[0].devmajor, 8);
+        assert_eq!(parsed.entries[0].devminor, 51);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let metas = extract_entries_with_raw(&parsed.entries, &parsed.raw_paths, tmp.path()).unwrap();
+        assert_eq!(metas[0].path, ".");
+
+        let (rebuilt_entries, breaks) =
+            collect_entries_with_breaks(tmp.path(), &metas, &parsed.options.trailer_breaks).unwrap();
+        let mut opts = parsed.options.clone();
+        opts.trailer_breaks = breaks;
+        let rebuilt_cpio = write_cpio_with_options(&rebuilt_entries, &opts).unwrap();
+        assert_eq!(rebuilt_cpio, orig_cpio);
     }
 }

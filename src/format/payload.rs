@@ -729,9 +729,9 @@ pub fn unpack_payload_file(
                             out
                         }
                         OP_REPLACE_XZ => {
-                            let mut cursor = Cursor::new(&blob);
+                            let mut dec = lzma_rust2::XzReader::new(blob.as_slice(), true);
                             let mut out = Vec::with_capacity(expected_len as usize);
-                            lzma_rs::xz_decompress(&mut cursor, &mut out).map_err(|e| {
+                            dec.read_to_end(&mut out).map_err(|e| {
                                 AmgError::Compression(format!(
                                     "payload xz decompress failed for '{}' op #{op_idx}: {e}",
                                     part.partition_name
@@ -911,15 +911,15 @@ pub fn pack_payload_file(
                     data_sha256_hash: Vec::new(),
                 });
             } else {
-                let mut xz_out = Vec::new();
-                let mut cursor = Cursor::new(slice);
-                let use_xz = lzma_rs::xz_compress(&mut cursor, &mut xz_out).is_ok()
-                    && xz_out.len() < slice.len();
-
-                let (op_type, blob): (u64, &[u8]) = if use_xz {
-                    (OP_REPLACE_XZ, &xz_out)
-                } else {
-                    (OP_REPLACE, slice)
+                let xz_out = crate::ramdisk::compress::compress(
+                    slice,
+                    crate::ramdisk::compress::CompressionFormat::Xz,
+                );
+                let (op_type, blob): (u64, &[u8]) = match &xz_out {
+                    Ok(compressed) if compressed.len() < slice.len() => {
+                        (OP_REPLACE_XZ, compressed.as_slice())
+                    }
+                    _ => (OP_REPLACE, slice),
                 };
                 let data_sha256_hash = Sha256::digest(blob).to_vec();
                 let data_length = blob.len() as u64;

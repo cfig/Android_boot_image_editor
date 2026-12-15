@@ -276,7 +276,7 @@ impl DtboImage {
                 if dts_path.is_file() {
                     let cur_dts = fs::read(&dts_path)?;
                     if hex::encode(Sha256::digest(&cur_dts)) != *orig_sha {
-                        compile_dts_with_dtc(&dts_path, &dtb_path)?
+                        compile_dts_with_dtc(&dts_path)?
                     } else {
                         fs::read(&dtb_path)?
                     }
@@ -431,5 +431,80 @@ mod tests {
         let manifest = parsed.unpack_to("dtbo", &out_dir).unwrap();
         let repacked = DtboImage::pack_from(&out_dir, &manifest).unwrap();
         assert_eq!(repacked, dtbo_bytes);
+    }
+
+    /// Regression test for https://github.com/cfig/Android_boot_image_editor/issues/186:
+    /// Packing an edited `.dts` must not overwrite the extracted `.dtb` in the workspace,
+    /// so restoring the original `.dts` reproduces the original DTBO byte-for-byte.
+    #[test]
+    fn issue_186_dtbo_edit_and_restore_dts_preserves_original_dtb() {
+        let tmp = TempDir::new().unwrap();
+        let seed_dts = tmp.path().join("seed.dts");
+        fs::write(&seed_dts, "/dts-v1/;\n/ {\n    compatible = \"amg,test\";\n};\n").unwrap();
+        let Ok(dtb0) = compile_dts_with_dtc(&seed_dts) else {
+            // `dtc` not installed on this test host; skip compiler roundtrip.
+            return;
+        };
+
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("dtbo.0.dtb"), &dtb0).unwrap();
+
+        let seed = DtboManifest {
+            source_name: "dtbo".to_string(),
+            version: 1,
+            page_size: 4096,
+            header_size: 32,
+            dt_entry_size: 32,
+            dt_entries_offset: 32,
+            original_total_size: 32 + 32 + dtb0.len() as u32,
+            entries: vec![DtboEntryManifest {
+                index: 0,
+                file: "dtbo.0.dtb".to_string(),
+                dts_file: None,
+                dts_sha256: None,
+                id: 1,
+                rev: 0,
+                custom: [0; 4],
+                original_offset: 64,
+                original_size: dtb0.len() as u32,
+            }],
+            avb: None,
+        };
+        let orig_dtbo = DtboImage::pack_from(&src_dir, &seed).unwrap();
+
+        let out_dir = tmp.path().join("out");
+        let manifest = DtboImage::parse(&orig_dtbo)
+            .unwrap()
+            .unpack_to("dtbo", &out_dir)
+            .unwrap();
+        let dts_path = out_dir.join(manifest.entries[0].dts_file.as_ref().unwrap());
+        let dtb_path = out_dir.join(&manifest.entries[0].file);
+        let orig_dts = fs::read_to_string(&dts_path).unwrap();
+        let orig_ws_dtb = fs::read(&dtb_path).unwrap();
+
+        // 1. Edit DTS and pack -> edited DTBO contains the new property, workspace DTB untouched.
+        let edited_dts = orig_dts.replace(
+            "compatible = \"amg,test\";",
+            "compatible = \"amg,test\";\n    amg-test-marker = \"issue71\";",
+        );
+        assert_ne!(edited_dts, orig_dts);
+        fs::write(&dts_path, &edited_dts).unwrap();
+
+        let edited_dtbo = DtboImage::pack_from(&out_dir, &manifest).unwrap();
+        assert_ne!(edited_dtbo, orig_dtbo);
+        assert_eq!(
+            fs::read(&dtb_path).unwrap(),
+            orig_ws_dtb,
+            "pack must not overwrite workspace dtbo.0.dtb"
+        );
+        let edited_parsed = DtboImage::parse(&edited_dtbo).unwrap();
+        let edited_decompiled = decompile_dtb(&edited_parsed.entries[0].data).unwrap();
+        assert!(edited_decompiled.contains("amg-test-marker"));
+
+        // 2. Restore original DTS and pack again -> exact 0-diff match with original DTBO.
+        fs::write(&dts_path, &orig_dts).unwrap();
+        let restored_dtbo = DtboImage::pack_from(&out_dir, &manifest).unwrap();
+        assert_eq!(restored_dtbo, orig_dtbo);
     }
 }

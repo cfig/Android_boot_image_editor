@@ -230,7 +230,7 @@ pub fn pack_dtb_blob(dir: &Path, entries: &[DtbEntryManifest]) -> Result<Vec<u8>
             let current_dts = fs::read(&dts_path)?;
             let current_sha = hex::encode(Sha256::digest(&current_dts));
             if current_sha != entry.dts_sha256 {
-                compile_dts_with_dtc(&dts_path, &dtb_path)?
+                compile_dts_with_dtc(&dts_path)?
             } else {
                 fs::read(&dtb_path)?
             }
@@ -254,8 +254,9 @@ pub fn decompile_dtb(dtb: &[u8]) -> Result<String> {
     decompile_dtb_pure_rust(dtb)
 }
 
-/// Compile an edited `.dts` file into `.dtb` using system `dtc`.
-pub fn compile_dts_with_dtc(dts_path: &Path, dtb_path: &Path) -> Result<Vec<u8>> {
+/// Compile an edited `.dts` file into `.dtb` bytes in memory using system `dtc` (`-o -`),
+/// without mutating any extracted `.dtb` file in the unpacked workspace.
+pub fn compile_dts_with_dtc(dts_path: &Path) -> Result<Vec<u8>> {
     let output = Command::new("dtc")
         .args([
             "-q",
@@ -264,7 +265,7 @@ pub fn compile_dts_with_dtc(dts_path: &Path, dtb_path: &Path) -> Result<Vec<u8>>
             "-O",
             "dtb",
             "-o",
-            &dtb_path.to_string_lossy(),
+            "-",
             &dts_path.to_string_lossy(),
         ])
         .output()
@@ -285,7 +286,7 @@ pub fn compile_dts_with_dtc(dts_path: &Path, dtb_path: &Path) -> Result<Vec<u8>>
         )));
     }
 
-    Ok(fs::read(dtb_path)?)
+    Ok(output.stdout)
 }
 
 /// Pure-Rust FDT-to-DTS decompiler (zero external dependencies).

@@ -14,6 +14,9 @@ pub enum AmgError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
+    #[error("{0}")]
+    OutputDir(String),
+
     #[error("invalid image structure: {0}")]
     InvalidImage(String),
 

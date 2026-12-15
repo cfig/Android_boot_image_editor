@@ -11,7 +11,9 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::error::{AmgError, Result};
-use crate::format::avb_keys::{DEFAULT_TESTKEY_RSA2048_PEM, DEFAULT_TESTKEY_RSA4096_PEM};
+use crate::format::avb_keys::{
+    DEFAULT_TESTKEY_RSA2048_PEM, DEFAULT_TESTKEY_RSA4096_PEM, DEFAULT_TESTKEY_RSA8192_PEM,
+};
 
 pub const AVB_MAGIC: &[u8; 4] = b"AVB0";
 pub const AVB_FOOTER_MAGIC: &[u8; 4] = b"AVBf";
@@ -408,6 +410,7 @@ fn builtin_key_sha1s() -> &'static [(String, &'static str)] {
         for (pem, name) in [
             (DEFAULT_TESTKEY_RSA2048_PEM, "AOSP testkey_rsa2048"),
             (DEFAULT_TESTKEY_RSA4096_PEM, "AOSP testkey_rsa4096"),
+            (DEFAULT_TESTKEY_RSA8192_PEM, "AOSP testkey_rsa8192"),
         ] {
             if let Ok(key) = load_private_key_pem(pem) {
                 if let Ok(pk) = encode_avb_public_key(&key.to_public_key()) {
@@ -1472,6 +1475,72 @@ pub fn disable_verity(vbmeta_bytes: &[u8], key_path: Option<&Path>) -> Result<Ve
     Ok(signed)
 }
 
+impl VbmetaImage {
+    /// Update matching `AvbHashDescriptor` and `AvbChainPartitionDescriptor` entries in-place
+    /// from modified partition images.
+    pub fn apply_partition_updates(&mut self, updates: &[(String, Vec<u8>)]) -> Result<()> {
+        for (part_name, img_bytes) in updates {
+            // If the partition image itself has an AVB footer, hash only the original payload.
+            let footer_opt = match AvbFooter::parse_from_image(img_bytes) {
+                Some(Ok(f)) if (f.original_image_size as usize) <= img_bytes.len() => Some(f),
+                _ => None,
+            };
+            let payload: &[u8] = match &footer_opt {
+                Some(footer) => &img_bytes[..footer.original_image_size as usize],
+                None => img_bytes.as_slice(),
+            };
+
+            let mut matched = false;
+            for desc in &mut self.descriptors {
+                match desc {
+                    AvbDescriptor::Hash(h) if &h.partition_name == part_name => {
+                        h.image_size = payload.len() as u64;
+                        h.digest = compute_hash(&h.hash_algorithm, &h.salt, payload)?;
+                        matched = true;
+                    }
+                    AvbDescriptor::ChainPartition(cp) if &cp.partition_name == part_name => {
+                        let chained_pk = extract_public_key_from_bytes(img_bytes)?;
+                        cp.public_key = chained_pk;
+                        matched = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !matched {
+                return Err(AmgError::Avb(format!(
+                    "partition '{part_name}' not found in vbmeta hash or chain descriptors"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Infer the AVB partition name strictly from the image's `AvbFooter` descriptor
+/// (`Hash` or `Hashtree` descriptor `partition_name`). Returns `None` if the image has
+/// no valid AVB footer or no partition descriptor.
+pub fn infer_partition_name_from_avb_footer(img_bytes: &[u8]) -> Option<String> {
+    let footer = AvbFooter::parse_from_image(img_bytes)?.ok()?;
+    let start = footer.vbmeta_offset as usize;
+    let end = start.saturating_add(footer.vbmeta_size as usize);
+    if end > img_bytes.len() {
+        return None;
+    }
+    let vb = VbmetaImage::parse(&img_bytes[start..end]).ok()?;
+    for desc in vb.descriptors {
+        match desc {
+            AvbDescriptor::Hash(h) if !h.partition_name.is_empty() => {
+                return Some(h.partition_name);
+            }
+            AvbDescriptor::Hashtree(ht) if !ht.partition_name.is_empty() => {
+                return Some(ht.partition_name);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Update `AvbHashDescriptor` and `AvbChainPartitionDescriptor` entries in `vbmeta.img`
 /// from modified partition images and re-sign.
 pub fn update_vbmeta_hashes(
@@ -1480,40 +1549,7 @@ pub fn update_vbmeta_hashes(
     key_path: Option<&Path>,
 ) -> Result<Vec<u8>> {
     let mut vb = VbmetaImage::parse(vbmeta_bytes)?;
-
-    for (part_name, img_bytes) in updates {
-        // If the partition image itself has an AVB footer, hash only the original payload.
-        let footer_opt = match AvbFooter::parse_from_image(img_bytes) {
-            Some(Ok(f)) if (f.original_image_size as usize) <= img_bytes.len() => Some(f),
-            _ => None,
-        };
-        let payload: &[u8] = match &footer_opt {
-            Some(footer) => &img_bytes[..footer.original_image_size as usize],
-            None => img_bytes.as_slice(),
-        };
-
-        let mut matched = false;
-        for desc in &mut vb.descriptors {
-            match desc {
-                AvbDescriptor::Hash(h) if &h.partition_name == part_name => {
-                    h.image_size = payload.len() as u64;
-                    h.digest = compute_hash(&h.hash_algorithm, &h.salt, payload)?;
-                    matched = true;
-                }
-                AvbDescriptor::ChainPartition(cp) if &cp.partition_name == part_name => {
-                    let chained_pk = extract_public_key_from_bytes(img_bytes)?;
-                    cp.public_key = chained_pk;
-                    matched = true;
-                }
-                _ => {}
-            }
-        }
-        if !matched {
-            return Err(AmgError::Avb(format!(
-                "partition '{part_name}' not found in vbmeta hash or chain descriptors"
-            )));
-        }
-    }
+    vb.apply_partition_updates(updates)?;
 
     let mut signed = vb.build_and_sign(key_path)?;
     if signed.len() < vbmeta_bytes.len() {
@@ -2034,10 +2070,8 @@ fn resolve_signing_key(
             Ok((requested_alg, Some(key)))
         }
         AvbAlgorithmType::Sha256Rsa8192 | AvbAlgorithmType::Sha512Rsa8192 => {
-            // Fall back to built-in RSA4096 when no 8192-bit --key is supplied.
-            let key = load_private_key_pem(DEFAULT_TESTKEY_RSA4096_PEM)?;
-            let effective = requested_alg.with_key_bits(4096)?;
-            Ok((effective, Some(key)))
+            let key = load_private_key_pem(DEFAULT_TESTKEY_RSA8192_PEM)?;
+            Ok((requested_alg, Some(key)))
         }
     }
 }
@@ -2094,7 +2128,7 @@ fn decode_avb_public_key(pk_bytes: &[u8]) -> Option<RsaPublicKey> {
     }
     let n = BigUint::from_bytes_be(&pk_bytes[8..8 + key_bytes]);
     let e = BigUint::from(65537u32);
-    RsaPublicKey::new(n, e).ok()
+    RsaPublicKey::new_with_max_size(n, e, 8192).ok()
 }
 
 fn verify_vbmeta_signature(
@@ -2874,5 +2908,51 @@ mod tests {
         assert!(chain_report.verified, "errors: {:?}", chain_report.errors);
         assert_eq!(chain_report.partitions.len(), 2);
         assert!(chain_report.partitions.iter().all(|p| p.ok));
+    }
+
+    /// Regression test for https://github.com/cfig/Android_boot_image_editor/issues/184:
+    /// Requesting `SHA256_RSA8192` or `SHA512_RSA8192` without `--key` must sign with
+    /// the built-in AOSP `testkey_rsa8192` and preserve algorithm ID 3 / 6 rather than
+    /// silently downgrading to RSA4096.
+    #[test]
+    fn issue_184_rsa8192_avb_sign_and_verify() {
+        let payload = vec![0x77u8; 4096];
+        for (alg, expected_id) in [
+            (AvbAlgorithmType::Sha256Rsa8192, 3u32),
+            (AvbAlgorithmType::Sha512Rsa8192, 6u32),
+        ] {
+            let cfg = AvbFooterConfig {
+                partition_name: "boot".to_string(),
+                partition_size: 65536,
+                algorithm: alg,
+                hash_algorithm: "sha256".to_string(),
+                salt_hex: "01020304".to_string(),
+                rollback_index: 0,
+                rollback_index_location: 0,
+                flags: 0,
+                hash_flags: 0,
+                release_string: Some("avbtool 1.1.0".to_string()),
+                props: Vec::new(),
+                raw_extra_descriptors_hex: Vec::new(),
+                original: None,
+            };
+            let signed = append_hash_footer(&payload, &cfg, None).unwrap();
+            let footer = AvbFooter::parse_from_image(&signed).unwrap().unwrap();
+            let start = footer.vbmeta_offset as usize;
+            let end = start + footer.vbmeta_size as usize;
+            let vb = VbmetaImage::parse(&signed[start..end]).unwrap();
+            assert_eq!(vb.algorithm, alg);
+            assert_eq!(vb.algorithm.to_u32(), expected_id);
+            assert_eq!(vb.signature_valid, Some(true));
+
+            let info = inspect_avb_footer(&signed).unwrap().unwrap();
+            assert_eq!(info.algorithm, alg.as_str());
+            assert_eq!(info.signature_valid, Some(true));
+            assert!(
+                info.signing_key.contains("AOSP testkey_rsa8192"),
+                "unexpected signing_key: {}",
+                info.signing_key
+            );
+        }
     }
 }

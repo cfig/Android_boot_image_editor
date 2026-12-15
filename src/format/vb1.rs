@@ -28,7 +28,7 @@ use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::Sha256;
 
 use crate::error::{AmgError, Result};
-use crate::format::avb_keys::DEFAULT_TESTKEY_RSA2048_PEM;
+use crate::format::avb_keys::{DEFAULT_VERITY_CERT_PEM, DEFAULT_VERITY_KEY_PEM};
 
 // ASN.1 DER tags
 const TAG_INTEGER: u8 = 0x02;
@@ -42,24 +42,87 @@ const TAG_SEQUENCE: u8 = 0x30;
 const TAG_SET: u8 = 0x31;
 
 /// DER-encoded `AlgorithmIdentifier` for `sha256WithRSAEncryption` (`1.2.840.113549.1.1.11`, NULL).
+/// Used in X.509 certificates and PKCS#7 SignedData.
 pub(crate) const ALG_SHA256_RSA_DER: &[u8] = &[
     0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B, 0x05, 0x00,
+];
+
+/// DER-encoded `AlgorithmIdentifier` for `sha256WithRSAEncryption` without NULL parameters,
+/// matching AOSP `BootSignature.java` / `Utils.getSignatureAlgorithmIdentifier`.
+const ALG_SHA256_RSA_NO_PARAMS_DER: &[u8] = &[
+    0x30, 0x0B, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B,
 ];
 
 /// OID bytes for `sha256WithRSAEncryption` (`1.2.840.113549.1.1.11`).
 const OID_SHA256_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B];
 
+fn default_vb1_format_version() -> u64 {
+    1
+}
+
+fn default_vb1_algorithm() -> String {
+    "sha256WithRSAEncryption".to_string()
+}
+
+/// Infer default AOSP VB 1.0 signing target from image filename
+/// (`platform/build/core/Makefile`: `$(BOOT_SIGNER) /recovery` for recovery images, `/boot` otherwise).
+/// Returns `(target, matched_name)`; `matched_name == false` means it fell back to `/boot` for a non-boot filename.
+pub fn default_target_for_source(source_name: &str) -> (&'static str, bool) {
+    let lower = source_name.to_ascii_lowercase();
+    if lower.contains("recovery") {
+        ("/recovery", true)
+    } else if lower.contains("boot") {
+        ("/boot", true)
+    } else {
+        ("/boot", false)
+    }
+}
+
+/// Return true if the boot header declares a nonzero Android version <= 7.x
+/// (Android 1.x–7.x), where VB 1.0 signing is selected by default when no
+/// AVB or VB1 configuration was detected during unpack.
+/// Missing or zero `os_version` returns `false`.
+pub fn should_auto_sign_for_os_version(os_version: Option<&str>) -> bool {
+    let Some(ver) = os_version else {
+        return false;
+    };
+    let Some(major_str) = ver.split('.').next() else {
+        return false;
+    };
+    matches!(major_str.parse::<u32>(), Ok(1..=7))
+}
+
 /// Serializable Verified Boot 1.0 configuration stored in `amg.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Vb1Config {
+    #[serde(default = "default_vb1_format_version")]
     pub format_version: u64,
+    #[serde(default)]
     pub target: String,
+    #[serde(default)]
     pub authenticated_length: u64,
+    #[serde(default = "default_vb1_algorithm")]
     pub algorithm: String,
+    #[serde(default)]
     pub cert_file: String,
+    #[serde(default)]
     pub cert_sha1: String,
     #[serde(default)]
     pub original_size: u64,
+}
+
+impl Default for Vb1Config {
+    fn default() -> Self {
+        Self {
+            format_version: default_vb1_format_version(),
+            target: String::new(),
+            authenticated_length: 0,
+            algorithm: default_vb1_algorithm(),
+            cert_file: String::new(),
+            cert_sha1: String::new(),
+            original_size: 0,
+        }
+    }
 }
 
 /// Read-only inspection summary for Verified Boot 1.0 signature.
@@ -136,17 +199,40 @@ pub fn append_vb1_signature(
         .to_public_key_der()
         .map_err(|e| AmgError::Avb(format!("failed to encode RSA SPKI: {e}")))?;
 
-    // Reuse original certificate DER if its embedded public key matches our signing key.
-    let (cert_der, matched_cert) = match existing_cert_der {
-        Some(orig_cert) if extract_spki_from_x509(orig_cert).as_deref() == Some(pub_spki.as_bytes()) => {
+    // Reuse original certificate DER (or PEM) if its embedded public key matches our signing key.
+    // Otherwise, use the built-in AOSP verity X.509 certificate when signing with the AOSP verity
+    // dev key, or generate a minimal self-signed X.509 certificate for custom keys.
+    let existing_normalized = existing_cert_der.map(normalize_cert_to_der);
+    let (cert_der, matched_cert) = match existing_normalized.as_deref() {
+        Some(orig_cert)
+            if extract_spki_from_x509(orig_cert).as_deref() == Some(pub_spki.as_bytes()) =>
+        {
             (orig_cert.to_vec(), true)
         }
-        _ => (build_minimal_self_signed_x509(&priv_key, pub_spki.as_bytes())?, false),
+        _ => {
+            let builtin_cert = decode_pem_block(DEFAULT_VERITY_CERT_PEM);
+            if let Some(verity_cert) = builtin_cert.filter(|c| {
+                extract_spki_from_x509(c).as_deref() == Some(pub_spki.as_bytes())
+            }) {
+                (verity_cert, false)
+            } else {
+                (
+                    build_minimal_self_signed_x509(&priv_key, pub_spki.as_bytes())?,
+                    false,
+                )
+            }
+        }
     };
 
-    // Build AuthenticatedAttributes ::= SEQUENCE { target UTF8String, length INTEGER }
+    // Build AuthenticatedAttributes ::= SEQUENCE { target PrintableString, length INTEGER }
+    // Matches AOSP `BootSignature.java` (`new DERPrintableString(target)`).
+    let target = if cfg.target.is_empty() {
+        "/boot"
+    } else {
+        cfg.target.as_str()
+    };
     let mut auth_attrs_body = Vec::new();
-    auth_attrs_body.extend_from_slice(&der_tlv(TAG_UTF8_STRING, cfg.target.as_bytes()));
+    auth_attrs_body.extend_from_slice(&der_tlv(TAG_PRINTABLE_STRING, target.as_bytes()));
     auth_attrs_body.extend_from_slice(&der_integer_u64(boot_payload.len() as u64));
     let auth_attrs_der = der_tlv(TAG_SEQUENCE, &auth_attrs_body);
 
@@ -161,7 +247,7 @@ pub fn append_vb1_signature(
     let mut seq_body = Vec::new();
     seq_body.extend_from_slice(&der_integer_u64(cfg.format_version.max(1)));
     seq_body.extend_from_slice(&cert_der);
-    seq_body.extend_from_slice(ALG_SHA256_RSA_DER);
+    seq_body.extend_from_slice(ALG_SHA256_RSA_NO_PARAMS_DER);
     seq_body.extend_from_slice(&auth_attrs_der);
     seq_body.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &sig_bytes));
     let sig_der = der_tlv(TAG_SEQUENCE, &seq_body);
@@ -358,13 +444,87 @@ pub(crate) fn build_minimal_self_signed_x509(
 }
 
 fn load_rsa_private_key(key_path: Option<&Path>) -> Result<RsaPrivateKey> {
-    let pem = match key_path {
-        Some(p) => fs::read_to_string(p)?,
-        None => DEFAULT_TESTKEY_RSA2048_PEM.to_string(),
+    let raw = match key_path {
+        Some(p) => fs::read(p)?,
+        None => {
+            return RsaPrivateKey::from_pkcs8_pem(DEFAULT_VERITY_KEY_PEM)
+                .map_err(|e| AmgError::Avb(format!("failed to parse built-in verity key: {e}")));
+        }
     };
-    RsaPrivateKey::from_pkcs8_pem(&pem)
-        .or_else(|_| RsaPrivateKey::from_pkcs1_pem(&pem))
-        .map_err(|e| AmgError::Avb(format!("failed to parse RSA private key PEM: {e}")))
+    if let Ok(pem) = std::str::from_utf8(&raw) {
+        if let Ok(key) = RsaPrivateKey::from_pkcs8_pem(pem).or_else(|_| RsaPrivateKey::from_pkcs1_pem(pem)) {
+            return Ok(key);
+        }
+    }
+    RsaPrivateKey::from_pkcs8_der(&raw)
+        .or_else(|_| RsaPrivateKey::from_pkcs1_der(&raw))
+        .map_err(|e| {
+            AmgError::Avb(format!(
+                "failed to parse RSA private key (PEM or PKCS#8/PKCS#1 DER): {e}"
+            ))
+        })
+}
+
+/// If `cert_bytes` is a PEM-encoded X.509 certificate, decode it to raw DER; otherwise return as-is.
+fn normalize_cert_to_der(cert_bytes: &[u8]) -> Vec<u8> {
+    if let Ok(text) = std::str::from_utf8(cert_bytes) {
+        if let Some(der) = decode_pem_block(text) {
+            return der;
+        }
+    }
+    cert_bytes.to_vec()
+}
+
+/// Minimal PEM base64 decoder for `-----BEGIN ...-----` / `-----END ...-----` blocks.
+fn decode_pem_block(pem: &str) -> Option<Vec<u8>> {
+    let mut in_body = false;
+    let mut b64 = Vec::new();
+    for line in pem.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("-----BEGIN ") {
+            in_body = true;
+            continue;
+        }
+        if trimmed.starts_with("-----END ") {
+            break;
+        }
+        if in_body {
+            b64.extend_from_slice(trimmed.as_bytes());
+        }
+    }
+    if b64.is_empty() {
+        return None;
+    }
+    decode_base64(&b64)
+}
+
+fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in input {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 fn read_der_tlv(data: &[u8]) -> Result<(u8, &[u8], &[u8])> {
@@ -474,5 +634,86 @@ mod tests {
             append_vb1_signature(&payload, &extracted_cfg, Some(&cert_der), None).unwrap();
         assert!(matched2);
         assert_eq!(resigned, signed);
+    }
+
+    /// Regression test for https://github.com/cfig/Android_boot_image_editor/issues/182:
+    /// Verify VB 1.0 signing uses the built-in AOSP verity key & X.509 certificate,
+    /// encodes `target` as ASN.1 PrintableString (0x13) and `algorithmIdentifier` without
+    /// NULL parameters (matching AOSP `BootSignature.java`), and supports PKCS#8 DER (.pk8) keys.
+    #[test]
+    fn issue_182_vb1_matches_aosp_boot_signer_encoding_and_verity_key() {
+        use rsa::pkcs8::EncodePrivateKey;
+
+        let payload = vec![0x5Au8; 4096];
+        // Minimal `{}` manifest config defaults format_version=1 and resolves target by source name.
+        let cfg: Vb1Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.format_version, 1);
+        assert_eq!(default_target_for_source("boot.img"), ("/boot", true));
+        assert_eq!(default_target_for_source("recovery.img"), ("/recovery", true));
+        assert_eq!(default_target_for_source("twrp.img"), ("/boot", false));
+
+        let (signed, _) = append_vb1_signature(&payload, &cfg, None, None).unwrap();
+        let tail = &signed[payload.len()..];
+
+        // Walk top-level AndroidVerifiedBootSignature SEQUENCE and verify exact ASN.1 tags.
+        let (TAG_SEQUENCE, top_body, trailing) = read_der_tlv(tail).unwrap() else {
+            panic!("expected top-level SEQUENCE");
+        };
+        assert!(trailing.is_empty());
+        let (TAG_INTEGER, ver_bytes, rest) = read_der_tlv(top_body).unwrap() else {
+            panic!("expected formatVersion INTEGER");
+        };
+        assert_eq!(parse_der_u64(ver_bytes).unwrap(), 1);
+
+        // Certificate must be the built-in AOSP verity.x509.pem DER.
+        let (TAG_SEQUENCE, _, rest_after_cert) = read_der_tlv(rest).unwrap() else {
+            panic!("expected certificate SEQUENCE");
+        };
+        let cert_der = &rest[..rest.len() - rest_after_cert.len()];
+        let expected_verity_cert = decode_pem_block(DEFAULT_VERITY_CERT_PEM).unwrap();
+        assert_eq!(cert_der, expected_verity_cert.as_slice());
+
+        // AlgorithmIdentifier must omit NULL parameter (13 bytes, matching AOSP BootSignature.java).
+        let (TAG_SEQUENCE, _, rest_after_alg) = read_der_tlv(rest_after_cert).unwrap() else {
+            panic!("expected algorithmIdentifier SEQUENCE");
+        };
+        let alg_der = &rest_after_cert[..rest_after_cert.len() - rest_after_alg.len()];
+        assert_eq!(alg_der, ALG_SHA256_RSA_NO_PARAMS_DER);
+
+        // AuthenticatedAttributes.target must be PrintableString (0x13), not UTF8String (0x0C).
+        let (TAG_SEQUENCE, attr_body, _) = read_der_tlv(rest_after_alg).unwrap() else {
+            panic!("expected authenticatedAttributes SEQUENCE");
+        };
+        let (tgt_tag, tgt_bytes, _) = read_der_tlv(attr_body).unwrap();
+        assert_eq!(tgt_tag, TAG_PRINTABLE_STRING);
+        assert_eq!(tgt_bytes, b"/boot");
+
+        // Passing the same key as raw PKCS#8 DER (.pk8) via --key must produce identical output.
+        let tmp = tempfile::tempdir().unwrap();
+        let pk8_path = tmp.path().join("verity.pk8");
+        let priv_key = RsaPrivateKey::from_pkcs8_pem(DEFAULT_VERITY_KEY_PEM).unwrap();
+        fs::write(&pk8_path, priv_key.to_pkcs8_der().unwrap().as_bytes()).unwrap();
+        let (signed_pk8, _) =
+            append_vb1_signature(&payload, &cfg, None, Some(&pk8_path)).unwrap();
+        assert_eq!(signed_pk8, signed);
+
+        let info = inspect_vb1_signature(&signed, payload.len())
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.signature_valid, Some(true));
+    }
+
+    /// Regression test for https://github.com/cfig/Android_boot_image_editor/issues/183:
+    /// Auto VB 1.0 signing applies only to nonzero Android versions <= 7.x.
+    #[test]
+    fn issue_183_should_auto_sign_for_os_version_rules() {
+        assert!(!should_auto_sign_for_os_version(None));
+        assert!(!should_auto_sign_for_os_version(Some("0.0.0")));
+        assert!(should_auto_sign_for_os_version(Some("5.0.0")));
+        assert!(should_auto_sign_for_os_version(Some("6.0.1")));
+        assert!(should_auto_sign_for_os_version(Some("7.0.0")));
+        assert!(should_auto_sign_for_os_version(Some("7.1.1")));
+        assert!(!should_auto_sign_for_os_version(Some("8.0.0")));
+        assert!(!should_auto_sign_for_os_version(Some("14.0.0")));
     }
 }

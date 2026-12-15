@@ -8,16 +8,16 @@ use tracing::{info, warn};
 use crate::adb::{flash_partition, pull_partition, FlashOptions, PullOptions};
 use crate::cli::{
     AvbArgs, AvbCertifyBootArgs, AvbCommands, AvbEraseFooterArgs, AvbExtractPubkeyArgs,
-    AvbUpdateArgs, AvbVerifyArgs, Commands, CompletionsArgs, DisableVerityArgs, FlashArgs,
-    InspectArgs, PackArgs, PullArgs, UnpackArgs,
+    AvbVerifyArgs, Commands, CompletionsArgs, DisableVerityArgs, FlashArgs, InspectArgs, PackArgs,
+    PullArgs, UnpackArgs,
 };
 use crate::error::{AmgError, Result};
 use crate::format::avb::{
     append_hash_footer, describe_pack_signing_key, describe_signing_key_match, disable_verity,
-    erase_avb_footer, extract_avb_footer_config, identify_signing_key, inspect_avb_footer,
-    load_avb_public_key_from_path, update_vbmeta_hashes, verify_avb_image, AvbAlgorithmType,
-    AvbDescriptor, AvbDescriptorInspectInfo, AvbFooterConfig, AvbFooterInspectInfo,
-    AvbVerifyReport, VbmetaImage, VbmetaInspectInfo,
+    erase_avb_footer, extract_avb_footer_config, identify_signing_key,
+    infer_partition_name_from_avb_footer, inspect_avb_footer, load_avb_public_key_from_path,
+    verify_avb_image, AvbAlgorithmType, AvbDescriptor, AvbDescriptorInspectInfo, AvbFooterConfig,
+    AvbFooterInspectInfo, AvbVerifyReport, VbmetaImage, VbmetaInspectInfo,
 };
 use crate::format::boot::{
     certify_boot_v4_image, parse_gki_signature_blobs, BootImage, BootInspectInfo,
@@ -34,7 +34,10 @@ use crate::format::payload::{
 use crate::format::sparse::{
     inspect_sparse_file, is_sparse_file, pack_sparse_file, unpack_sparse_file, SparseInspectInfo,
 };
-use crate::format::vb1::{append_vb1_signature, extract_vb1_config, inspect_vb1_signature};
+use crate::format::vb1::{
+    append_vb1_signature, default_target_for_source, extract_vb1_config, inspect_vb1_signature,
+    should_auto_sign_for_os_version, Vb1Config,
+};
 use crate::format::vendor_boot::{VendorBootImage, VendorBootInspectInfo};
 use crate::format::{detect_image_kind_with_path, AmgManifest, ImageKind, RawRamdiskManifest};
 use crate::ramdisk::compress::decompress;
@@ -653,10 +656,16 @@ fn prepare_clean_output_dir(out_dir: &Path, force: bool) -> Result<()> {
 
         let is_non_empty = fs::read_dir(out_dir)?.next().is_some();
         if is_non_empty && !force {
-            if let Err(reason) = AmgManifest::load(out_dir) {
-                return Err(AmgError::InvalidArgument(format!(
-                    "refusing to clear non-empty output directory '{}': missing or invalid {} ({reason}). \
-                     Choose another directory with `-o <DIR>` or pass `-f`/`--force` to replace its contents",
+            let manifest_path = out_dir.join(AmgManifest::FILENAME);
+            if !manifest_path.exists() {
+                return Err(AmgError::OutputDir(format!(
+                    "output directory '{}' is not empty\n  hint: use -o <DIR> for another path, or -f/--force to replace",
+                    out_dir.display(),
+                )));
+            }
+            if AmgManifest::load(out_dir).is_err() {
+                return Err(AmgError::OutputDir(format!(
+                    "output directory '{}' is not empty (invalid {})\n  hint: use -o <DIR> for another path, or -f/--force to replace",
                     out_dir.display(),
                     AmgManifest::FILENAME,
                 )));
@@ -695,6 +704,26 @@ fn log_unpacked_avb_key(avb_cfg: Option<&AvbFooterConfig>) {
     }
 }
 
+fn format_orig_key_brief(orig_label: Option<&str>, orig_sha1: Option<&str>) -> String {
+    let known_name = orig_label.and_then(|l| l.strip_prefix("known release key: "));
+    let sha1_short = orig_sha1
+        .filter(|s| !s.is_empty())
+        .map(|s| &s[..s.len().min(12)]);
+    match (known_name, sha1_short) {
+        (Some(name), Some(s)) => format!("{name}, sha1: {s}"),
+        (Some(name), None) => name.to_string(),
+        (None, Some(s)) => format!("sha1: {s}"),
+        (None, None) => "unknown".to_string(),
+    }
+}
+
+fn short_fallback_key_name(effective_key: &str) -> &str {
+    effective_key
+        .split(" (")
+        .next()
+        .unwrap_or(effective_key)
+}
+
 fn log_pack_signing_status(avb_cfg: &AvbFooterConfig, key_path: Option<&Path>) -> Result<()> {
     if avb_cfg.algorithm == AvbAlgorithmType::None && key_path.is_none() {
         return Ok(());
@@ -706,22 +735,20 @@ fn log_pack_signing_status(avb_cfg: &AvbFooterConfig, key_path: Option<&Path>) -
         let orig_label = avb_cfg
             .original
             .as_ref()
-            .and_then(|o| o.signing_key.as_deref())
-            .unwrap_or("unknown private release key");
+            .and_then(|o| o.signing_key.as_deref());
         let orig_sha1 = avb_cfg
             .original
             .as_ref()
             .and_then(|o| o.public_key_sha1.as_deref());
-        let orig_desc = format_key_line(orig_label, orig_sha1);
+        let orig_brief = format_orig_key_brief(orig_label, orig_sha1);
         if key_path.is_none() {
+            let fallback_name = short_fallback_key_name(&effective_key);
             warn!(
-                "Original private key is NOT available (original image was signed with: {orig_desc}). \
-                 Re-signed using fallback {effective_key}. \
-                 Pass `--key <PEM>` if you have the original private key, or update/disable vbmeta before flashing."
+                "Original private key not available ({orig_brief}); re-signed with {fallback_name}.\n  hint: pass --key <PEM> to specify a private key"
             );
         } else {
             warn!(
-                "Signing with custom key ({effective_key}), which differs from original image's key ({orig_desc})."
+                "Signing with custom key ({effective_key}), differs from original ({orig_brief})."
             );
         }
     }
@@ -1015,6 +1042,12 @@ fn run_pack(args: PackArgs) -> Result<()> {
             .join(format!("{}.repacked.{default_ext}", manifest.source_name()))
     });
 
+    if !args.images.is_empty() && !matches!(manifest, AmgManifest::Vbmeta(_)) {
+        return Err(AmgError::InvalidArgument(
+            "--image is only supported when packing vbmeta.img".to_string(),
+        ));
+    }
+
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -1035,28 +1068,79 @@ fn run_pack(args: PackArgs) -> Result<()> {
                     ", AVB signed",
                 )
             } else if let Some(vb1_cfg) = &boot_manifest.vb1 {
-                let cert_path = args.dir.join(&vb1_cfg.cert_file);
-                let orig_cert = fs::read(&cert_path).ok();
+                let mut resolved_vb1 = vb1_cfg.clone();
+                if resolved_vb1.target.is_empty() {
+                    let (target, matched_name) =
+                        default_target_for_source(&boot_manifest.source_name);
+                    if !matched_name {
+                        warn!(
+                            "VB 1.0 target defaulted to {target} for '{}'; set vb1.target in amg.json if needed",
+                            boot_manifest.source_name
+                        );
+                    }
+                    resolved_vb1.target = target.to_string();
+                }
+                let orig_cert = if resolved_vb1.cert_file.is_empty() {
+                    None
+                } else {
+                    fs::read(args.dir.join(&resolved_vb1.cert_file)).ok()
+                };
                 let (signed, matched) = append_vb1_signature(
                     &raw_bytes,
-                    vb1_cfg,
+                    &resolved_vb1,
                     orig_cert.as_deref(),
                     args.key.as_deref(),
                 )?;
                 if matched {
-                    info!("VB 1.0 re-signed with matching key (target={})", vb1_cfg.target);
+                    info!(
+                        "VB 1.0 re-signed with matching key (target={})",
+                        resolved_vb1.target
+                    );
+                } else if resolved_vb1.cert_sha1.is_empty() {
+                    info!(
+                        "VB 1.0 signed with {} (target={})",
+                        if args.key.is_some() {
+                            "custom key"
+                        } else {
+                            "AOSP verity_key"
+                        },
+                        resolved_vb1.target
+                    );
                 } else if args.key.is_none() {
+                    let sha1 = &resolved_vb1.cert_sha1[..resolved_vb1.cert_sha1.len().min(12)];
                     warn!(
-                        "Original VB 1.0 private key is NOT available (original cert_sha1: {}). \
-                         Re-signed with fallback AOSP testkey_rsa2048. Pass `--key <PEM>` if you have the original private key.",
-                        &vb1_cfg.cert_sha1[..vb1_cfg.cert_sha1.len().min(12)]
+                        "Original VB 1.0 private key not available (sha1: {sha1}); re-signed with AOSP verity_key.\n  hint: pass --key <PEM/PK8> to specify a private key"
                     );
                 } else {
+                    let sha1 = &resolved_vb1.cert_sha1[..resolved_vb1.cert_sha1.len().min(12)];
                     warn!(
-                        "VB 1.0 signed with custom key differing from original certificate (cert_sha1: {}).",
-                        &vb1_cfg.cert_sha1[..vb1_cfg.cert_sha1.len().min(12)]
+                        "VB 1.0 signed with custom key, differs from original (sha1: {sha1})."
                     );
                 }
+                (signed, ", VB 1.0 signed")
+            } else if should_auto_sign_for_os_version(boot_manifest.os_version.as_deref()) {
+                let (target, matched_name) = default_target_for_source(&boot_manifest.source_name);
+                if !matched_name {
+                    warn!(
+                        "VB 1.0 target defaulted to {target} for '{}'; set vb1.target in amg.json if needed",
+                        boot_manifest.source_name
+                    );
+                }
+                let auto_vb1 = Vb1Config {
+                    target: target.to_string(),
+                    ..Default::default()
+                };
+                let (signed, _) =
+                    append_vb1_signature(&raw_bytes, &auto_vb1, None, args.key.as_deref())?;
+                let os_ver = boot_manifest.os_version.as_deref().unwrap_or("unknown");
+                let key_desc = if args.key.is_some() {
+                    "custom key"
+                } else {
+                    "AOSP verity_key"
+                };
+                info!(
+                    "Auto-selected VB 1.0 signing for Android {os_ver} (target={target}, key={key_desc})"
+                );
                 (signed, ", VB 1.0 signed")
             } else {
                 (raw_bytes, "")
@@ -1112,28 +1196,34 @@ fn run_pack(args: PackArgs) -> Result<()> {
                 if matches_original {
                     info!("AVB re-signed with matching key: {effective_key}");
                 } else {
-                    let orig_desc = format_key_line(
-                        vb_manifest
-                            .original_signing_key
-                            .as_deref()
-                            .unwrap_or("unknown private release key"),
+                    let orig_brief = format_orig_key_brief(
+                        vb_manifest.original_signing_key.as_deref(),
                         vb_manifest.original_public_key_sha1.as_deref(),
                     );
                     if args.key.is_none() {
+                        let fallback_name = short_fallback_key_name(&effective_key);
                         warn!(
-                            "Original private key is NOT available (original vbmeta was signed with: {orig_desc}). \
-                             Re-signed using fallback {effective_key}. \
-                             Pass `--key <PEM>` if you have the original private key."
+                            "Original private key not available ({orig_brief}); re-signed with {fallback_name}.\n  hint: pass --key <PEM> to specify a private key"
                         );
                     } else {
                         warn!(
-                            "Signing with custom key ({effective_key}), which differs from original vbmeta's key ({orig_desc})."
+                            "Signing with custom key ({effective_key}), differs from original ({orig_brief})."
                         );
                     }
                 }
             }
 
-            let vb = VbmetaImage::from_manifest_in_dir(vb_manifest, Some(&args.dir))?;
+            let mut vb = VbmetaImage::from_manifest_in_dir(vb_manifest, Some(&args.dir))?;
+            if !args.images.is_empty() {
+                let updates = resolve_pack_image_updates(&args.images)?;
+                let names: Vec<&str> = updates.iter().map(|(n, _)| n.as_str()).collect();
+                vb.apply_partition_updates(&updates)?;
+                info!(
+                    "Updated {} partition descriptor(s) in vbmeta: {}",
+                    updates.len(),
+                    names.join(", ")
+                );
+            }
             let mut signed = vb.build_and_sign(args.key.as_deref())?;
             if signed.len() < vb_manifest.original_size as usize {
                 signed.resize(vb_manifest.original_size as usize, 0);
@@ -1289,11 +1379,27 @@ fn run_avb(args: AvbArgs) -> Result<()> {
     match args.command {
         AvbCommands::Verify(v) => run_avb_verify(v),
         AvbCommands::DisableVerity(dv) => run_avb_disable_verity(dv),
-        AvbCommands::Update(upd) => run_avb_update(upd),
         AvbCommands::ExtractPublicKey(epk) => run_avb_extract_public_key(epk),
         AvbCommands::EraseFooter(ef) => run_avb_erase_footer(ef),
         AvbCommands::CertifyBoot(cb) => run_avb_certify_boot(cb),
     }
+}
+
+/// Resolve `amg pack --image <PATH>` arguments into `(partition_name, image_bytes)`.
+/// Infers each partition name strictly from the image's AVB footer descriptor.
+fn resolve_pack_image_updates(paths: &[PathBuf]) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let img_bytes = fs::read(path)?;
+        let part_name = infer_partition_name_from_avb_footer(&img_bytes).ok_or_else(|| {
+            AmgError::InvalidArgument(format!(
+                "cannot infer partition name from AVB footer of '{}'",
+                path.display()
+            ))
+        })?;
+        out.push((part_name, img_bytes));
+    }
+    Ok(out)
 }
 
 fn parse_partition_image_specs(specs: &[String]) -> Result<Vec<(String, PathBuf)>> {
@@ -1394,32 +1500,6 @@ fn run_avb_disable_verity(args: DisableVerityArgs) -> Result<()> {
     info!(
         "Disabled AVB verification (flags=2, {} bytes) -> {}",
         patched.len(),
-        args.output.display()
-    );
-    Ok(())
-}
-
-fn run_avb_update(args: AvbUpdateArgs) -> Result<()> {
-    let vbmeta_bytes = fs::read(&args.vbmeta)?;
-    let specs = parse_partition_image_specs(&args.images)?;
-    let mut updates: Vec<(String, Vec<u8>)> = Vec::with_capacity(specs.len());
-
-    for (part, path) in specs {
-        let img_bytes = fs::read(&path)?;
-        updates.push((part, img_bytes));
-    }
-
-    let updated = update_vbmeta_hashes(&vbmeta_bytes, &updates, args.key.as_deref())?;
-    if let Some(parent) = args.output.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    fs::write(&args.output, &updated)?;
-    info!(
-        "Updated {} partition descriptor(s) in vbmeta ({} bytes) -> {}",
-        updates.len(),
-        updated.len(),
         args.output.display()
     );
     Ok(())
@@ -1597,6 +1677,7 @@ mod tests {
             dir: out_dir.clone(),
             output: None,
             key: None,
+            images: Vec::new(),
         })
         .unwrap();
 
@@ -1660,15 +1741,21 @@ mod tests {
         );
         assert_eq!(parsed_disabled.signature_valid, Some(true));
 
-        // avb update from repacked signed boot image
+        // unpack vbmeta.img and pack with --image (auto-inferred partition name from AVB footer)
+        let vbmeta_out_dir = tmp.path().join("vbmeta_out");
+        run_unpack(UnpackArgs {
+            image: vbmeta_path,
+            output: vbmeta_out_dir.clone(),
+            partitions: Vec::new(),
+            force: false,
+        })
+        .unwrap();
         let updated_path = tmp.path().join("vbmeta_updated.img");
-        run_avb(AvbArgs {
-            command: AvbCommands::Update(AvbUpdateArgs {
-                vbmeta: vbmeta_path,
-                images: vec![format!("boot={}", repacked_path.display())],
-                output: updated_path.clone(),
-                key: None,
-            }),
+        run_pack(PackArgs {
+            dir: vbmeta_out_dir,
+            output: Some(updated_path.clone()),
+            key: None,
+            images: vec![repacked_path.clone()],
         })
         .unwrap();
         let parsed_updated = VbmetaImage::parse(&fs::read(&updated_path).unwrap()).unwrap();
@@ -1757,6 +1844,7 @@ mod tests {
             dir: out_dir.clone(),
             output: None,
             key: None,
+            images: Vec::new(),
         })
         .unwrap();
 
@@ -1891,6 +1979,7 @@ mod tests {
             dir: out_dir.clone(),
             output: None,
             key: None,
+            images: Vec::new(),
         })
         .unwrap();
 
@@ -1945,6 +2034,7 @@ mod tests {
             dir: out_dir.clone(),
             output: None,
             key: None,
+            images: Vec::new(),
         })
         .unwrap();
         let repacked = fs::read(out_dir.join("ramdisk.repacked.img")).unwrap();
@@ -1982,6 +2072,7 @@ mod tests {
             dir: out_dir.clone(),
             output: None,
             key: None,
+            images: Vec::new(),
         })
         .unwrap();
         let repacked = fs::read(out_dir.join("misc.repacked.img")).unwrap();
@@ -2045,11 +2136,36 @@ mod tests {
             dir: out_dir.clone(),
             output: None,
             key: None,
+            images: Vec::new(),
         })
         .unwrap();
         assert_eq!(
             fs::read(out_dir.join("system.repacked.img")).unwrap(),
             fs::read(&sparse_path).unwrap()
+        );
+    }
+
+    #[test]
+    fn pack_key_warning_formats_known_and_unknown_keys() {
+        assert_eq!(
+            format_orig_key_brief(
+                Some("unknown private release key"),
+                Some("69bd1549c035abcdef1234567890")
+            ),
+            "sha1: 69bd1549c035"
+        );
+        assert_eq!(
+            format_orig_key_brief(
+                Some("known release key: 'Pixel 7' by Google"),
+                Some("572d31e590179862f896f8d71b93a39e93403d5f")
+            ),
+            "'Pixel 7' by Google, sha1: 572d31e59017"
+        );
+        assert_eq!(
+            short_fallback_key_name(
+                "AOSP testkey_rsa4096 (built-in dev key) (sha1: 2597c218aae4)"
+            ),
+            "AOSP testkey_rsa4096"
         );
     }
 }

@@ -253,7 +253,7 @@ fn e2e_boot_unpack_edit_pack_and_vbmeta_workflow() {
     assert_eq!(reinspect_json["cmdline"], "console=ttyS0 amg.e2e=1");
     assert_eq!(reinspect_json["avb"]["signature_valid"], true);
 
-    // 7. Create vbmeta.img and test `amg avb disable-verity` and `amg avb update`
+    // 7. Create vbmeta.img and test `amg avb disable-verity` and `amg pack --image`
     let salt = vec![0xCA, 0xFE];
     let vbmeta = VbmetaImage {
         required_libavb_version_major: 1,
@@ -305,21 +305,36 @@ fn e2e_boot_unpack_edit_pack_and_vbmeta_workflow() {
     assert_eq!(dv_json["verification_disabled"], true);
     assert_eq!(dv_json["signature_valid"], true);
 
-    // avb update
+    // unpack vbmeta.img and repack with --image <PATH> (partition name inferred from AVB footer)
+    let vb_out_dir = tmp.path().join("vbmeta_out");
+    let vb_unpack = Command::new(amg_bin())
+        .args([
+            "unpack",
+            vbmeta_path.to_str().unwrap(),
+            "-o",
+            vb_out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(vb_unpack.status.success());
+
     let vb_updated = tmp.path().join("vbmeta_updated.img");
     let upd_out = Command::new(amg_bin())
         .args([
-            "avb",
-            "update",
-            vbmeta_path.to_str().unwrap(),
+            "pack",
+            vb_out_dir.to_str().unwrap(),
             "--image",
-            &format!("boot={}", repacked_path.display()),
+            repacked_path.to_str().unwrap(),
             "-o",
             vb_updated.to_str().unwrap(),
         ])
         .output()
         .unwrap();
-    assert!(upd_out.status.success());
+    assert!(
+        upd_out.status.success(),
+        "pack vbmeta --image failed: {}",
+        String::from_utf8_lossy(&upd_out.stderr)
+    );
 
     let upd_inspect = Command::new(amg_bin())
         .args(["inspect", vb_updated.to_str().unwrap(), "--json"])
@@ -329,6 +344,23 @@ fn e2e_boot_unpack_edit_pack_and_vbmeta_workflow() {
     let upd_json: serde_json::Value = serde_json::from_slice(&upd_inspect.stdout).unwrap();
     assert_eq!(upd_json["signature_valid"], true);
     assert_eq!(upd_json["descriptors"][0]["partition_name"], "boot");
+
+    // Verify the updated vbmeta against the repacked boot image.
+    let verify_out = Command::new(amg_bin())
+        .args([
+            "avb",
+            "verify",
+            vb_updated.to_str().unwrap(),
+            "--image",
+            &format!("boot={}", repacked_path.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_out.status.success(),
+        "avb verify failed: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
 }
 
 #[test]
@@ -606,9 +638,9 @@ fn e2e_issue_178_unpack_guards_non_empty_dir_and_logs_deletion() {
         .unwrap();
     assert!(!res_no_manifest.status.success());
     let stderr1 = String::from_utf8_lossy(&res_no_manifest.stderr);
-    assert!(stderr1.contains("./out"));
-    assert!(stderr1.contains("-o"));
-    assert!(stderr1.contains("-f"));
+    assert!(stderr1.contains("error: output directory './out' is not empty\n"));
+    assert!(stderr1.contains("hint: use -o <DIR> for another path, or -f/--force to replace"));
+    assert!(!stderr1.contains("invalid amg.json"));
     assert!(!stderr1.contains("Removing existing output directory:"));
     assert_eq!(fs::read(&keep_file).unwrap(), b"important user data");
 
@@ -621,6 +653,8 @@ fn e2e_issue_178_unpack_guards_non_empty_dir_and_logs_deletion() {
         .unwrap();
     assert!(!res_bad_json.status.success());
     let stderr2 = String::from_utf8_lossy(&res_bad_json.stderr);
+    assert!(stderr2.contains("error: output directory './out' is not empty (invalid amg.json)\n"));
+    assert!(stderr2.contains("hint: use -o <DIR> for another path, or -f/--force to replace"));
     assert!(!stderr2.contains("Removing existing output directory:"));
     assert_eq!(fs::read(&keep_file).unwrap(), b"important user data");
 
@@ -632,6 +666,8 @@ fn e2e_issue_178_unpack_guards_non_empty_dir_and_logs_deletion() {
         .output()
         .unwrap();
     assert!(!res_wrong_schema.status.success());
+    let stderr3 = String::from_utf8_lossy(&res_wrong_schema.stderr);
+    assert!(stderr3.contains("error: output directory './out' is not empty (invalid amg.json)\n"));
     assert_eq!(fs::read(&keep_file).unwrap(), b"important user data");
 
     // 4. `amg unpack -f boot.img` -> succeeds, logs deletion, replaces contents, writes valid amg.json.
@@ -699,3 +735,134 @@ fn e2e_issue_178_unpack_guards_non_empty_dir_and_logs_deletion() {
     assert!(!custom_dir.join("foreign.txt").exists());
     assert!(custom_dir.join("amg.json").is_file());
 }
+
+/// Regression test for https://github.com/cfig/Android_boot_image_editor/issues/183:
+/// Images declaring Android 7.x or earlier without an AVB/VB1 config automatically
+/// receive an AOSP VB 1.0 signature using the bundled verity key/cert and AOSP target
+/// conventions (`/boot` for boot images, `/recovery` for recovery images). Images with
+/// missing/zero `os_version` or Android 8.0+ remain unsigned when no signing config exists.
+#[test]
+fn e2e_issue_183_auto_vb1_for_android_7_boot_and_recovery() {
+    let tmp = TempDir::new().unwrap();
+
+    let make_boot_v0 = |os_version: Option<&str>| -> Vec<u8> {
+        let img = BootImage {
+            header_version: 0,
+            page_size: 2048,
+            os_version: os_version.map(str::to_string),
+            os_patch_level: os_version.map(|_| "2017-10".to_string()),
+            cmdline: "console=ttyS0".to_string(),
+            name: String::new(),
+            kernel_addr: 0x0000_8000,
+            ramdisk_addr: 0x0100_0000,
+            second_addr: 0x00F0_0000,
+            tags_addr: 0x0000_0100,
+            dtb_addr: 0,
+            kernel: b"FAKE_KERNEL_ISSUE_183".to_vec(),
+            ramdisk: make_sample_ramdisk(CompressionFormat::Gzip),
+            second: Vec::new(),
+            recovery_dtbo: Vec::new(),
+            dtb: Vec::new(),
+            boot_signature: Vec::new(),
+            gki_signature: Vec::new(),
+            original_size: 0,
+        };
+        img.to_bytes().unwrap()
+    };
+
+    // 1. Android 7.1.1 boot.img (with unrecognized trailing vendor bytes) -> auto VB1 target=/boot
+    let mut boot7 = make_boot_v0(Some("7.1.1"));
+    let boot7_payload_len = boot7.len();
+    boot7.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]);
+    let boot7_path = tmp.path().join("boot.img");
+    fs::write(&boot7_path, &boot7).unwrap();
+
+    let boot7_out = tmp.path().join("out_boot7");
+    let unpack = Command::new(amg_bin())
+        .args(["unpack", boot7_path.to_str().unwrap(), "-o", boot7_out.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(unpack.status.success());
+
+    let boot7_signed = tmp.path().join("boot7.signed.img");
+    let pack = Command::new(amg_bin())
+        .args(["pack", boot7_out.to_str().unwrap(), "-o", boot7_signed.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pack.status.success());
+    let pack_log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&pack.stdout),
+        String::from_utf8_lossy(&pack.stderr)
+    );
+    assert!(pack_log.contains("Auto-selected VB 1.0 signing for Android 7.1.1"));
+    assert!(pack_log.contains("target=/boot"));
+
+    let inspect = Command::new(amg_bin())
+        .args(["inspect", boot7_signed.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(inspect.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(json["vb1"]["target"], "/boot");
+    assert_eq!(json["vb1"]["signature_valid"], true);
+    assert_eq!(json["vb1"]["authenticated_length"], boot7_payload_len);
+    assert!(json["vb1"]["cert_sha1"].as_str().unwrap().starts_with("14a33cebe3e8"));
+
+    // 2. Android 7.1.1 recovery.img -> auto VB1 target=/recovery (AOSP spec)
+    let rec7 = make_boot_v0(Some("7.1.1"));
+    let rec7_path = tmp.path().join("recovery.img");
+    fs::write(&rec7_path, &rec7).unwrap();
+
+    let rec7_out = tmp.path().join("out_rec7");
+    assert!(Command::new(amg_bin())
+        .args(["unpack", rec7_path.to_str().unwrap(), "-o", rec7_out.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let rec7_signed = tmp.path().join("recovery7.signed.img");
+    assert!(Command::new(amg_bin())
+        .args(["pack", rec7_out.to_str().unwrap(), "-o", rec7_signed.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let inspect_rec = Command::new(amg_bin())
+        .args(["inspect", rec7_signed.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(inspect_rec.status.success());
+    let rec_json: serde_json::Value = serde_json::from_slice(&inspect_rec.stdout).unwrap();
+    assert_eq!(rec_json["vb1"]["target"], "/recovery");
+    assert_eq!(rec_json["vb1"]["signature_valid"], true);
+    assert!(rec_json["vb1"]["cert_sha1"].as_str().unwrap().starts_with("14a33cebe3e8"));
+
+    // 3. Missing/zero os_version (like Fugu 5.0) and Android 8.0.0 stay unsigned (0-diff)
+    for (label, os_ver) in [("zero", None), ("android8", Some("8.0.0"))] {
+        let raw = make_boot_v0(os_ver);
+        let img_path = tmp.path().join(format!("boot_{label}.img"));
+        fs::write(&img_path, &raw).unwrap();
+        let out_dir = tmp.path().join(format!("out_{label}"));
+        let repacked = tmp.path().join(format!("repacked_{label}.img"));
+
+        assert!(Command::new(amg_bin())
+            .args(["unpack", img_path.to_str().unwrap(), "-o", out_dir.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(Command::new(amg_bin())
+            .args(["pack", out_dir.to_str().unwrap(), "-o", repacked.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert_eq!(
+            fs::read(&repacked).unwrap(),
+            raw,
+            "{label} unsigned boot image must remain unsigned (0-diff)"
+        );
+    }
+}
+

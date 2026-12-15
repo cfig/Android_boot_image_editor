@@ -115,9 +115,13 @@ pub struct PackArgs {
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
-    /// Path to a custom PEM private key for AVB signing
+    /// Path to a custom PEM/PK8 private key for AVB/VB1 signing
     #[arg(long)]
     pub key: Option<PathBuf>,
+
+    /// Updated partition image(s) to refresh descriptors when packing vbmeta.img
+    #[arg(long = "image", value_name = "PATH")]
+    pub images: Vec<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -133,9 +137,6 @@ pub enum AvbCommands {
 
     /// Disable AVB verification and dm-verity (sets vbmeta flags = 2)
     DisableVerity(DisableVerityArgs),
-
-    /// Update hash or chain-partition descriptors in vbmeta.img from modified partition images
-    Update(AvbUpdateArgs),
 
     /// Extract AOSP AVB public key binary (.avbpubkey) from a PEM key, vbmeta.img, or signed image
     ExtractPublicKey(AvbExtractPubkeyArgs),
@@ -175,24 +176,6 @@ pub struct DisableVerityArgs {
     pub vbmeta: PathBuf,
 
     /// Output path for the patched vbmeta image
-    #[arg(short, long)]
-    pub output: PathBuf,
-
-    /// Optional custom PEM private key for re-signing
-    #[arg(long)]
-    pub key: Option<PathBuf>,
-}
-
-#[derive(Debug, Args)]
-pub struct AvbUpdateArgs {
-    /// Path to vbmeta.img
-    pub vbmeta: PathBuf,
-
-    /// Partition image mappings in the form <partition>=<path> (e.g. boot=boot_new.img)
-    #[arg(long = "image", value_name = "PART=PATH", required = true)]
-    pub images: Vec<String>,
-
-    /// Output path for the updated vbmeta image
     #[arg(short, long)]
     pub output: PathBuf,
 
@@ -348,7 +331,10 @@ fn localize_zh_cn(cmd: Command) -> Command {
                 .mut_arg("output", |a| {
                     a.help("重打包输出路径（默认 <目录>/<名称>.repacked.img）")
                 })
-                .mut_arg("key", |a| a.help("用于 AVB 签名的自定义 PEM 私钥路径"))
+                .mut_arg("key", |a| a.help("用于 AVB/VB1 签名的自定义 PEM/PK8 私钥路径"))
+                .mut_arg("images", |a| {
+                    a.help("重打包 vbmeta.img 时同步更新指定分区镜像的描述符（可重复传入）")
+                })
         })
         .mut_subcommand("pull", |sub| {
             sub.about("通过 adb 从已连接的 Android 设备拉取指定分区镜像（必须显式指定分区名）")
@@ -381,7 +367,7 @@ fn localize_zh_cn(cmd: Command) -> Command {
                 })
         })
         .mut_subcommand("avb", |sub| {
-            sub.about("AVB 辅助命令（验签校验、禁用校验、更新 vbmeta 描述符、提取公钥、移除 footer）")
+            sub.about("AVB 辅助命令（验签校验、禁用校验、提取公钥、移除 footer、重签 GKI boot_signature）")
                 .disable_help_flag(true)
                 .mut_subcommand("verify", |s| {
                     s.about("校验 vbmeta.img 或带 AVB footer 的分区镜像（验签、校验哈希与链式分区）")
@@ -401,16 +387,6 @@ fn localize_zh_cn(cmd: Command) -> Command {
                         .disable_help_flag(true)
                         .mut_arg("vbmeta", |a| a.help("vbmeta.img 文件路径"))
                         .mut_arg("output", |a| a.help("修改后的 vbmeta 输出路径"))
-                        .mut_arg("key", |a| a.help("可选：用于重签名的自定义 PEM 私钥路径"))
-                })
-                .mut_subcommand("update", |s| {
-                    s.about("根据修改后的分区镜像更新 vbmeta.img 中的哈希或链式分区描述符并重签")
-                        .disable_help_flag(true)
-                        .mut_arg("vbmeta", |a| a.help("vbmeta.img 文件路径"))
-                        .mut_arg("images", |a| {
-                            a.help("分区与镜像映射，格式为 <分区名>=<路径>（如 boot=boot_new.img）")
-                        })
-                        .mut_arg("output", |a| a.help("更新后的 vbmeta 输出路径"))
                         .mut_arg("key", |a| a.help("可选：用于重签名的自定义 PEM 私钥路径"))
                 })
                 .mut_subcommand("extract-public-key", |s| {
@@ -519,29 +495,28 @@ mod tests {
     }
 
     #[test]
-    fn avb_update_parses_multiple_images() {
+    fn pack_parses_multiple_images() {
         let cli = Cli::try_parse_from([
             "amg",
-            "avb",
-            "update",
-            "vbmeta.img",
+            "pack",
+            "out_vbmeta",
             "--image",
-            "boot=boot_new.img",
+            "boot_new.img",
             "--image",
-            "vendor_boot=vendor_boot_new.img",
+            "vendor_boot_new.img",
             "-o",
             "vbmeta_new.img",
         ])
         .unwrap();
         match cli.command {
-            Commands::Avb(AvbArgs {
-                command: AvbCommands::Update(args),
-            }) => {
+            Commands::Pack(args) => {
+                assert_eq!(args.dir, PathBuf::from("out_vbmeta"));
                 assert_eq!(args.images.len(), 2);
-                assert_eq!(args.images[0], "boot=boot_new.img");
-                assert_eq!(args.images[1], "vendor_boot=vendor_boot_new.img");
+                assert_eq!(args.images[0], PathBuf::from("boot_new.img"));
+                assert_eq!(args.images[1], PathBuf::from("vendor_boot_new.img"));
+                assert_eq!(args.output, Some(PathBuf::from("vbmeta_new.img")));
             }
-            _ => panic!("expected avb update command"),
+            _ => panic!("expected pack command"),
         }
     }
 
