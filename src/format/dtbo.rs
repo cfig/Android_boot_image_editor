@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{AmgError, Result};
 use crate::format::avb::{AvbFooterConfig, AvbFooterInspectInfo};
-use crate::format::dtb::{compile_dts_with_dtc, decompile_dtb, FDT_MAGIC};
+use crate::format::dtb::{decompile_dtb, resolve_dtb_entry_bytes, FDT_MAGIC};
 
 /// Big-endian DTBO table header magic (`0xD7B7AB1E`).
 pub const DTBO_MAGIC: [u8; 4] = [0xD7, 0xB7, 0xAB, 0x1E];
@@ -269,23 +269,12 @@ impl DtboImage {
 
         for entry_meta in &manifest.entries {
             let dtb_path = dir.join(&entry_meta.file);
-            let bytes = if let (Some(df), Some(orig_sha)) =
-                (&entry_meta.dts_file, &entry_meta.dts_sha256)
-            {
-                let dts_path = dir.join(df);
-                if dts_path.is_file() {
-                    let cur_dts = fs::read(&dts_path)?;
-                    if hex::encode(Sha256::digest(&cur_dts)) != *orig_sha {
-                        compile_dts_with_dtc(&dts_path)?
-                    } else {
-                        fs::read(&dtb_path)?
-                    }
-                } else {
-                    fs::read(&dtb_path)?
-                }
-            } else {
-                fs::read(&dtb_path)?
+            let dts_path_buf = entry_meta.dts_file.as_ref().map(|df| dir.join(df));
+            let dts_info = match (&dts_path_buf, &entry_meta.dts_sha256) {
+                (Some(p), Some(sha)) => Some((p.as_path(), sha.as_str())),
+                _ => None,
             };
+            let bytes = resolve_dtb_entry_bytes(&dtb_path, dts_info)?;
             let dt_size = u32::try_from(bytes.len())
                 .map_err(|_| AmgError::InvalidImage("DTBO entry exceeds u32".to_string()))?;
 
@@ -349,6 +338,7 @@ impl DtboImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::dtb::compile_dts_with_dtc;
     use tempfile::TempDir;
 
     fn fake_dtb(tag: &[u8]) -> Vec<u8> {

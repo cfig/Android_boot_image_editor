@@ -96,6 +96,10 @@ pub struct CpioEntryMeta {
     pub rdevminor: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_target: Option<String>,
+    /// Hex-encoded original payload for an earlier duplicate `S_IFREG` entry whose
+    /// file on disk was overwritten by a later entry at the same path with different bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowed_data_hex: Option<String>,
 }
 
 impl CpioEntryMeta {
@@ -491,11 +495,19 @@ pub fn extract_entries_with_raw(
 ) -> Result<Vec<CpioEntryMeta>> {
     fs::create_dir_all(out_dir)?;
 
+    // Track the final occurrence index for each normalized path so earlier shadowed
+    // regular-file entries with distinct payloads can preserve their bytes in metadata.
+    let mut last_path_idx: HashMap<&str, usize> = HashMap::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        last_path_idx.insert(entry.path.as_str(), idx);
+    }
+
     let mut metas = Vec::with_capacity(entries.len());
 
     for (idx, entry) in entries.iter().enumerate() {
         let target = out_dir.join(&entry.path);
         let mut link_target = None;
+        let mut shadowed_data_hex = None;
 
         match entry.file_type() {
             S_IFDIR => {
@@ -504,6 +516,14 @@ pub fn extract_entries_with_raw(
                 }
             }
             S_IFREG => {
+                if let Some(&last_idx) = last_path_idx.get(entry.path.as_str()) {
+                    if last_idx != idx {
+                        let last_entry = &entries[last_idx];
+                        if !(last_entry.is_regular() && last_entry.data == entry.data) {
+                            shadowed_data_hex = Some(hex::encode(&entry.data));
+                        }
+                    }
+                }
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -550,6 +570,7 @@ pub fn extract_entries_with_raw(
             rdevmajor: entry.rdevmajor,
             rdevminor: entry.rdevminor,
             link_target,
+            shadowed_data_hex,
         });
     }
 
@@ -676,6 +697,32 @@ pub fn collect_entries_with_breaks(
             next_ino = next_ino.saturating_add(1);
             v
         });
+
+        if meta.file_type() == S_IFREG {
+            if let Some(hex_str) = &meta.shadowed_data_hex {
+                let shadowed_data = hex::decode(hex_str).map_err(|e| {
+                    AmgError::Cpio(format!(
+                        "invalid shadowed_data_hex for '{}': {e}",
+                        meta.path
+                    ))
+                })?;
+                result.push(CpioEntry {
+                    path: meta.wire_path().to_string(),
+                    ino,
+                    mode: meta.mode,
+                    uid: meta.uid,
+                    gid: meta.gid,
+                    nlink: meta.nlink.unwrap_or(1),
+                    mtime: meta.mtime,
+                    devmajor: meta.devmajor,
+                    devminor: meta.devminor,
+                    rdevmajor: meta.rdevmajor,
+                    rdevminor: meta.rdevminor,
+                    data: shadowed_data,
+                });
+                continue;
+            }
+        }
 
         match (disk_item, meta.file_type()) {
             (DiskItem::File { data, .. }, S_IFREG) => {
@@ -1192,5 +1239,109 @@ mod tests {
         opts.trailer_breaks = breaks;
         let rebuilt_cpio = write_cpio_with_options(&rebuilt_entries, &opts).unwrap();
         assert_eq!(rebuilt_cpio, orig_cpio);
+    }
+
+    /// Regression test for https://github.com/cfig/Android_boot_image_editor/issues/188:
+    /// When a CPIO archive contains duplicate regular-file entries at the same path with
+    /// distinct payloads (e.g., concatenated base + overlay ramdisk), a no-edit round trip
+    /// must preserve each occurrence's original payload instead of overwriting the earlier
+    /// entry with the final entry's bytes.
+    #[test]
+    fn issue_188_preserves_distinct_duplicate_cpio_regular_file_payloads() {
+        let first_payload = b".dev/block/by-name/system /system ext4 ro\n".to_vec();
+        let second_payload = b"/dev/block/by-name/system /system ext4 ro\n".to_vec();
+        assert_ne!(first_payload, second_payload);
+
+        let orig_entries = vec![
+            CpioEntry {
+                path: "first_stage_ramdisk".to_string(),
+                ino: 10,
+                mode: S_IFDIR | 0o755,
+                uid: 0,
+                gid: 0,
+                nlink: 2,
+                mtime: 0,
+                devmajor: 0,
+                devminor: 0,
+                rdevmajor: 0,
+                rdevminor: 0,
+                data: Vec::new(),
+            },
+            CpioEntry {
+                path: "first_stage_ramdisk/fstab.ext4".to_string(),
+                ino: 11,
+                mode: S_IFREG | 0o644,
+                uid: 0,
+                gid: 0,
+                nlink: 1,
+                mtime: 0,
+                devmajor: 0,
+                devminor: 0,
+                rdevmajor: 0,
+                rdevminor: 0,
+                data: first_payload.clone(),
+            },
+            CpioEntry {
+                path: "first_stage_ramdisk/fstab.ext4".to_string(),
+                ino: 22,
+                mode: S_IFREG | 0o644,
+                uid: 0,
+                gid: 0,
+                nlink: 1,
+                mtime: 0,
+                devmajor: 0,
+                devminor: 0,
+                rdevmajor: 0,
+                rdevminor: 0,
+                data: second_payload.clone(),
+            },
+        ];
+
+        let orig_cpio = write_cpio(&orig_entries).unwrap();
+        let parsed = parse_cpio_archive(&orig_cpio).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let metas =
+            extract_entries_with_raw(&parsed.entries, &parsed.raw_paths, tmp.path()).unwrap();
+
+        // Earlier shadowed occurrence saves its distinct payload; winning occurrence does not.
+        assert!(metas[1].shadowed_data_hex.is_some());
+        assert!(metas[2].shadowed_data_hex.is_none());
+        // Disk holds the final/winning entry's contents.
+        assert_eq!(
+            fs::read(tmp.path().join("first_stage_ramdisk/fstab.ext4")).unwrap(),
+            second_payload
+        );
+
+        // No-edit round trip through JSON manifest reproduces the exact original CPIO bytes.
+        let json = serde_json::to_string(&metas).unwrap();
+        let reloaded_metas: Vec<CpioEntryMeta> = serde_json::from_str(&json).unwrap();
+        let (rebuilt_entries, breaks) =
+            collect_entries_with_breaks(tmp.path(), &reloaded_metas, &parsed.options.trailer_breaks)
+                .unwrap();
+        let mut opts = parsed.options.clone();
+        opts.trailer_breaks = breaks;
+        let rebuilt_cpio = write_cpio_with_options(&rebuilt_entries, &opts).unwrap();
+        assert_eq!(rebuilt_cpio, orig_cpio);
+
+        // Editing the extracted file updates the winning (second) entry while keeping the first.
+        let edited_payload = b"/dev/block/by-name/system /system ext4 rw\n".to_vec();
+        fs::write(
+            tmp.path().join("first_stage_ramdisk/fstab.ext4"),
+            &edited_payload,
+        )
+        .unwrap();
+        let (edited_entries, _) =
+            collect_entries_with_breaks(tmp.path(), &reloaded_metas, &parsed.options.trailer_breaks)
+                .unwrap();
+        assert_eq!(edited_entries[1].data, first_payload);
+        assert_eq!(edited_entries[2].data, edited_payload);
+
+        // Identical duplicate payloads must NOT bloat manifest with shadowed_data_hex.
+        let mut ident_entries = orig_entries.clone();
+        ident_entries[1].data = second_payload.clone();
+        let ident_tmp = tempfile::tempdir().unwrap();
+        let ident_metas = extract_entries(&ident_entries, ident_tmp.path()).unwrap();
+        assert!(ident_metas[1].shadowed_data_hex.is_none());
+        assert!(ident_metas[2].shadowed_data_hex.is_none());
     }
 }

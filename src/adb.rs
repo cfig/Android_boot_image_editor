@@ -97,7 +97,7 @@ pub fn infer_partition_name(image_path: &Path, data: &[u8]) -> String {
         Some(ImageKind::Misc) => return "misc".to_string(),
         Some(ImageKind::Ramdisk) => return "ramdisk".to_string(),
         Some(ImageKind::Dtbo) => return "dtbo".to_string(),
-        Some(ImageKind::Sparse | ImageKind::Payload | ImageKind::Dtb) | None => {}
+        Some(ImageKind::Sparse | ImageKind::Payload | ImageKind::Dtb | ImageKind::Ext4) | None => {}
     }
 
     image_path

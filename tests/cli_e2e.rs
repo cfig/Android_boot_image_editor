@@ -161,6 +161,7 @@ fn e2e_boot_unpack_edit_pack_and_vbmeta_workflow() {
         dtb: Vec::new(),
         boot_signature: Vec::new(),
         gki_signature: Vec::new(),
+        id_includes_recovery_dtbo: false,
         original_size: 0,
     };
     let raw_boot = boot.to_bytes().unwrap();
@@ -620,6 +621,7 @@ fn e2e_issue_178_unpack_guards_non_empty_dir_and_logs_deletion() {
         dtb: Vec::new(),
         boot_signature: Vec::new(),
         gki_signature: Vec::new(),
+        id_includes_recovery_dtbo: false,
         original_size: 0,
     };
     let boot_path = tmp.path().join("boot.img");
@@ -765,6 +767,7 @@ fn e2e_issue_183_auto_vb1_for_android_7_boot_and_recovery() {
             dtb: Vec::new(),
             boot_signature: Vec::new(),
             gki_signature: Vec::new(),
+            id_includes_recovery_dtbo: false,
             original_size: 0,
         };
         img.to_bytes().unwrap()

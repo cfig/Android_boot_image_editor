@@ -26,6 +26,11 @@ use crate::format::dtb::{
     inspect_dtb_bytes, pack_dtb_blob, unpack_dtb_blob, DtbInspectInfo, DtbManifest,
 };
 use crate::format::dtbo::{DtboImage, DtboInspectInfo};
+use crate::format::ext4::{inspect_ext4_bytes, inspect_ext4_file, is_ext4_file, Ext4InspectInfo};
+use crate::format::legacy_ota::{
+    inspect_legacy_ota_file, is_legacy_ota_zip_file, pack_legacy_ota_file, unpack_legacy_ota_file,
+    LegacyOtaInspectInfo,
+};
 use crate::format::misc::{MiscImage, MiscInspectInfo};
 use crate::format::payload::{
     inspect_payload_file, is_payload_or_ota_zip_file, pack_ota_zip_file, pack_payload_file,
@@ -39,7 +44,11 @@ use crate::format::vb1::{
     should_auto_sign_for_os_version, Vb1Config,
 };
 use crate::format::vendor_boot::{VendorBootImage, VendorBootInspectInfo};
-use crate::format::{detect_image_kind_with_path, AmgManifest, ImageKind, RawRamdiskManifest};
+use crate::format::{
+    append_samsung_trailer_if_present, detect_htc_volantis_wrapper, detect_image_kind_with_path,
+    inspect_samsung_trailer, unpack_htc_volantis_wrapper, unpack_samsung_trailer,
+    wrap_htc_volantis_if_present, AmgManifest, ImageKind, RawRamdiskManifest,
+};
 use crate::ramdisk::compress::decompress;
 use crate::ramdisk::cpio::parse_cpio;
 use crate::ramdisk::{pack_ramdisk, unpack_ramdisk};
@@ -95,16 +104,45 @@ fn run_inspect(args: InspectArgs) -> Result<()> {
         }
         return Ok(());
     }
+    if is_legacy_ota_zip_file(&args.image)? {
+        let info = inspect_legacy_ota_file(&args.image)?;
+        if args.json {
+            let json = serde_json::to_string_pretty(&info).map_err(|e| {
+                AmgError::InvalidImage(format!("failed to serialize legacy OTA info: {e}"))
+            })?;
+            println!("{json}");
+        } else {
+            print_legacy_ota_inspect(&args.image, &info);
+        }
+        return Ok(());
+    }
+    if is_ext4_file(&args.image)? {
+        let info = inspect_ext4_file(&args.image)?;
+        if args.json {
+            let json = serde_json::to_string_pretty(&info).map_err(|e| {
+                AmgError::InvalidImage(format!("failed to serialize ext4 info: {e}"))
+            })?;
+            println!("{json}");
+        } else {
+            print_ext4_inspect(&args.image, &info);
+        }
+        return Ok(());
+    }
 
     let data = fs::read(&args.image)?;
     match detect_image_kind_with_path(&data, Some(&args.image)) {
         Some(ImageKind::Boot | ImageKind::InitBoot) => {
-            let image = BootImage::parse(&data)?;
+            let htc = detect_htc_volantis_wrapper(&data);
+            let boot_bytes = htc.as_ref().map(|w| w.payload).unwrap_or(&data);
+            let image = BootImage::parse(boot_bytes)?;
             let mut info = image.inspect_info();
-            info.avb = inspect_avb_footer(&data)?;
+            info.file_size = data.len() as u64;
+            info.avb = inspect_avb_footer(boot_bytes)?;
             if info.avb.is_none() {
-                info.vb1 = inspect_vb1_signature(&data, image.payload_end_offset())?;
+                info.vb1 = inspect_vb1_signature(boot_bytes, image.payload_end_offset())?;
             }
+            info.samsung_trailer = inspect_samsung_trailer(boot_bytes, image.payload_end_offset());
+            info.htc_wrapper = htc.as_ref().map(|w| w.info.clone());
             if args.json {
                 let json = serde_json::to_string_pretty(&info).map_err(|e| {
                     AmgError::InvalidImage(format!("failed to serialize inspect info: {e}"))
@@ -119,6 +157,7 @@ fn run_inspect(args: InspectArgs) -> Result<()> {
             let image = VendorBootImage::parse(&data)?;
             let mut info = image.inspect_info();
             info.avb = inspect_avb_footer(&data)?;
+            info.samsung_trailer = inspect_samsung_trailer(&data, image.payload_end_offset());
             if args.json {
                 let json = serde_json::to_string_pretty(&info).map_err(|e| {
                     AmgError::InvalidImage(format!("failed to serialize inspect info: {e}"))
@@ -217,8 +256,93 @@ fn run_inspect(args: InspectArgs) -> Result<()> {
             }
             Ok(())
         }
+        Some(ImageKind::Ext4) => {
+            let info = inspect_ext4_bytes(&data)?;
+            if args.json {
+                let json = serde_json::to_string_pretty(&info).map_err(|e| {
+                    AmgError::InvalidImage(format!("failed to serialize ext4 info: {e}"))
+                })?;
+                println!("{json}");
+            } else {
+                print_ext4_inspect(&args.image, &info);
+            }
+            Ok(())
+        }
         Some(ImageKind::Payload) => unreachable!("handled via streaming path above"),
         None => Err(AmgError::UnsupportedFormat(args.image)),
+    }
+}
+
+fn print_ext4_inspect(path: &Path, info: &Ext4InspectInfo) {
+    println!("Image:           {}", path.display());
+    println!("Type:            {}", info.image_type);
+    println!("File Size:       {} bytes", info.file_size);
+    if !info.volume_name.is_empty() {
+        println!("Volume Name:     {}", info.volume_name);
+    }
+    if !info.last_mounted.is_empty() {
+        println!("Last Mounted:    {}", info.last_mounted);
+    }
+    println!("UUID:            {}", info.uuid);
+    println!("Block Size:      {} bytes", info.block_size);
+    println!(
+        "Blocks:          {} ({} free, fs size {} bytes)",
+        info.blocks_count, info.free_blocks_count, info.filesystem_size
+    );
+    println!(
+        "Inodes:          {} ({} free)",
+        info.inodes_count, info.free_inodes_count
+    );
+    if let Some(avb) = &info.avb {
+        print_avb_footer_summary(avb);
+    }
+    if let Some(root) = &info.hashtree_root_digest {
+        println!("Hashtree Root:   {root}");
+    }
+    if let Some(tree_sz) = info.hashtree_size {
+        println!("Hashtree Size:   {tree_sz} bytes");
+    }
+    if let Some(fec_sz) = info.fec_size {
+        if fec_sz > 0 {
+            println!("FEC Size:        {fec_sz} bytes");
+        }
+    }
+}
+
+fn print_legacy_ota_inspect(path: &Path, info: &LegacyOtaInspectInfo) {
+    println!("Image:           {}", path.display());
+    println!("Type:            {}", info.image_type);
+    println!("File Size:       {} bytes", info.file_size);
+    if let Some(t) = &info.ota_type {
+        println!("OTA Type:        {t}");
+    }
+    if let Some(dev) = &info.pre_device {
+        println!("Device:          {dev}");
+    }
+    if let Some(ver) = &info.android_version {
+        println!("Android Version: {ver}");
+    }
+    if let Some(bid) = &info.build_id {
+        println!("Build ID:        {bid}");
+    }
+    if let Some(pb) = &info.post_build {
+        println!("Post Build:      {pb}");
+    }
+    if let Some(ts) = &info.post_timestamp {
+        println!("Post Timestamp:  {ts}");
+    }
+    println!(
+        "Signatures:      JAR={}, SignApk whole-file={}, otacert={}",
+        if info.jar_signed { "yes" } else { "no" },
+        if info.whole_file_signed { "yes" } else { "no" },
+        if info.has_otacert { "yes" } else { "no" },
+    );
+    println!("Entries ({}):", info.entry_count);
+    for e in &info.entries {
+        println!(
+            "  - {} ({}, {} bytes -> {} bytes)",
+            e.path, e.compression, e.uncompressed_size, e.compressed_size
+        );
     }
 }
 
@@ -498,6 +622,22 @@ fn print_boot_inspect(path: &Path, info: &BootInspectInfo) {
             &vb1.cert_sha1[..vb1.cert_sha1.len().min(12)]
         );
     }
+    if let Some(ref st) = info.samsung_trailer {
+        println!(
+            "Samsung Trailer: {} ({} bytes @ offset {})",
+            st.kind, st.size, st.offset
+        );
+    }
+    if let Some(ref htc) = info.htc_wrapper {
+        println!(
+            "HTC Wrapper:     Volantis ({} B header @ 0, payload {} B @ {}, {} B trailer @ {})",
+            htc.header_size,
+            htc.payload_size,
+            htc.payload_offset,
+            htc.trailer_size,
+            htc.trailer_offset
+        );
+    }
 }
 
 fn print_vendor_boot_inspect(path: &Path, info: &VendorBootInspectInfo) {
@@ -534,6 +674,12 @@ fn print_vendor_boot_inspect(path: &Path, info: &VendorBootInspectInfo) {
     }
     if let Some(ref avb) = info.avb {
         print_avb_footer_summary(avb);
+    }
+    if let Some(ref st) = info.samsung_trailer {
+        println!(
+            "Samsung Trailer: {} ({} bytes @ offset {})",
+            st.kind, st.size, st.offset
+        );
     }
 }
 
@@ -724,6 +870,16 @@ fn short_fallback_key_name(effective_key: &str) -> &str {
         .unwrap_or(effective_key)
 }
 
+fn avb_pack_status_note(avb: Option<&AvbFooterConfig>, key_path: Option<&Path>) -> &'static str {
+    match avb {
+        None => ", no AVB footer",
+        Some(cfg) if cfg.algorithm == AvbAlgorithmType::None && key_path.is_none() => {
+            ", AVB footer unsigned"
+        }
+        Some(_) => ", AVB footer signed",
+    }
+}
+
 fn log_pack_signing_status(avb_cfg: &AvbFooterConfig, key_path: Option<&Path>) -> Result<()> {
     if avb_cfg.algorithm == AvbAlgorithmType::None && key_path.is_none() {
         return Ok(());
@@ -801,14 +957,39 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
         );
         return Ok(());
     }
+    if is_legacy_ota_zip_file(&args.image)? {
+        prepare_clean_output_dir(&args.output, args.force)?;
+        let (legacy_manifest, extracted_count) =
+            unpack_legacy_ota_file(&args.image, &args.output)?;
+        let ota_type = legacy_manifest
+            .ota_type
+            .clone()
+            .unwrap_or_else(|| "LEGACY".to_string());
+        let manifest = AmgManifest::LegacyOta(legacy_manifest);
+        manifest.save(&args.output)?;
+
+        info!(
+            "Unpacked legacy OTA ({ota_type}, {extracted_count} file(s)) -> {}",
+            args.output.display()
+        );
+        return Ok(());
+    }
+    if is_ext4_file(&args.image)? {
+        return Err(AmgError::InvalidArgument(format!(
+            "ext4 filesystem unpack/repack is not supported yet (planned for Phase 3): '{}' — use `amg inspect` to view ext4 and AVB metadata",
+            args.image.display()
+        )));
+    }
 
     let data = fs::read(&args.image)?;
     match detect_image_kind_with_path(&data, Some(&args.image)) {
         Some(ImageKind::Boot | ImageKind::InitBoot) => {
-            let image = BootImage::parse(&data)?;
-            let avb_cfg = extract_avb_footer_config(&data)?;
+            let htc = detect_htc_volantis_wrapper(&data);
+            let boot_bytes = htc.as_ref().map(|w| w.payload).unwrap_or(&data);
+            let image = BootImage::parse(boot_bytes)?;
+            let avb_cfg = extract_avb_footer_config(boot_bytes)?;
             let vb1_extracted = if avb_cfg.is_none() {
-                extract_vb1_config(&data, image.payload_end_offset())?
+                extract_vb1_config(boot_bytes, image.payload_end_offset())?
             } else {
                 None
             };
@@ -831,6 +1012,11 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
                 fs::write(args.output.join(&vb1_cfg.cert_file), &cert_der)?;
                 boot_manifest.vb1 = Some(vb1_cfg);
             }
+            boot_manifest.samsung_trailer =
+                unpack_samsung_trailer(boot_bytes, image.payload_end_offset(), &args.output)?;
+            if let Some(ref w) = htc {
+                boot_manifest.htc_wrapper = Some(unpack_htc_volantis_wrapper(w, &args.output)?);
+            }
             let manifest = AmgManifest::from_boot_image(&image, boot_manifest.clone());
             manifest.save(&args.output)?;
 
@@ -844,6 +1030,15 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
                 image.header_version,
                 args.output.display()
             );
+            if let Some(htc_meta) = &boot_manifest.htc_wrapper {
+                info!(
+                    "HTC Volantis wrapper: 256 B header -> {}, 256 B trailer -> {}",
+                    htc_meta.header_file, htc_meta.trailer_file
+                );
+            }
+            if let Some(st) = &boot_manifest.samsung_trailer {
+                info!("Samsung trailer: {} -> {}", st.kind, st.file);
+            }
             if let Some(vb1) = &boot_manifest.vb1 {
                 info!(
                     "Signing key (VB 1.0, {}): target={}, cert_sha1={}",
@@ -883,6 +1078,8 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
             prepare_clean_output_dir(&args.output, args.force)?;
             let mut vb_manifest = image.unpack_to(source_name, &args.output)?;
             vb_manifest.avb = avb_cfg;
+            vb_manifest.samsung_trailer =
+                unpack_samsung_trailer(&data, image.payload_end_offset(), &args.output)?;
             let manifest = AmgManifest::VendorBoot(vb_manifest.clone());
             manifest.save(&args.output)?;
 
@@ -892,6 +1089,9 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
                 image.ramdisks.len(),
                 args.output.display()
             );
+            if let Some(st) = &vb_manifest.samsung_trailer {
+                info!("Samsung trailer: {} -> {}", st.kind, st.file);
+            }
             log_unpacked_avb_key(vb_manifest.avb.as_ref());
             Ok(())
         }
@@ -1022,6 +1222,10 @@ fn run_unpack(args: UnpackArgs) -> Result<()> {
             );
             Ok(())
         }
+        Some(ImageKind::Ext4) => Err(AmgError::InvalidArgument(format!(
+            "ext4 filesystem unpack/repack is not supported yet (planned for Phase 3): '{}' — use `amg inspect` to view ext4 and AVB metadata",
+            args.image.display()
+        ))),
         Some(ImageKind::Sparse | ImageKind::Payload) => {
             unreachable!("handled via streaming path above")
         }
@@ -1034,6 +1238,7 @@ fn run_pack(args: PackArgs) -> Result<()> {
     let default_ext = match &manifest {
         AmgManifest::Dtb(_) => "dtb",
         AmgManifest::Payload(p) if p.source_is_ota_zip => "zip",
+        AmgManifest::LegacyOta(_) => "zip",
         AmgManifest::Payload(_) => "bin",
         _ => "img",
     };
@@ -1060,12 +1265,17 @@ fn run_pack(args: PackArgs) -> Result<()> {
             if image.resign_v4_signatures(args.key.as_deref())? {
                 info!("Re-signed embedded boot v4 GKI boot_signature (16 KiB)");
             }
-            let raw_bytes = image.to_bytes()?;
+            let mut raw_bytes = image.to_bytes()?;
+            append_samsung_trailer_if_present(
+                &mut raw_bytes,
+                &args.dir,
+                boot_manifest.samsung_trailer.as_ref(),
+            )?;
             let (final_bytes, sig_note) = if let Some(avb_cfg) = &boot_manifest.avb {
                 log_pack_signing_status(avb_cfg, args.key.as_deref())?;
                 (
                     append_hash_footer(&raw_bytes, avb_cfg, args.key.as_deref())?,
-                    ", AVB signed",
+                    avb_pack_status_note(Some(avb_cfg), args.key.as_deref()),
                 )
             } else if let Some(vb1_cfg) = &boot_manifest.vb1 {
                 let mut resolved_vb1 = vb1_cfg.clone();
@@ -1118,6 +1328,13 @@ fn run_pack(args: PackArgs) -> Result<()> {
                     );
                 }
                 (signed, ", VB 1.0 signed")
+            } else if boot_manifest.htc_wrapper.is_some() {
+                let (wrapped, note) = wrap_htc_volantis_if_present(
+                    raw_bytes,
+                    &args.dir,
+                    boot_manifest.htc_wrapper.as_ref(),
+                )?;
+                (wrapped, note.unwrap_or(avb_pack_status_note(None, None)))
             } else if should_auto_sign_for_os_version(boot_manifest.os_version.as_deref()) {
                 let (target, matched_name) = default_target_for_source(&boot_manifest.source_name);
                 if !matched_name {
@@ -1143,7 +1360,7 @@ fn run_pack(args: PackArgs) -> Result<()> {
                 );
                 (signed, ", VB 1.0 signed")
             } else {
-                (raw_bytes, "")
+                (raw_bytes, avb_pack_status_note(None, None))
             };
             fs::write(&out_path, &final_bytes)?;
 
@@ -1163,7 +1380,12 @@ fn run_pack(args: PackArgs) -> Result<()> {
         }
         AmgManifest::VendorBoot(vb_manifest) => {
             let image = VendorBootImage::pack_from(&args.dir, vb_manifest)?;
-            let raw_bytes = image.to_bytes()?;
+            let mut raw_bytes = image.to_bytes()?;
+            append_samsung_trailer_if_present(
+                &mut raw_bytes,
+                &args.dir,
+                vb_manifest.samsung_trailer.as_ref(),
+            )?;
             let final_bytes = match &vb_manifest.avb {
                 Some(avb_cfg) => {
                     log_pack_signing_status(avb_cfg, args.key.as_deref())?;
@@ -1177,11 +1399,7 @@ fn run_pack(args: PackArgs) -> Result<()> {
                 "Packed vendor_boot (v{}, {} bytes{}) -> {}",
                 image.header_version,
                 final_bytes.len(),
-                if vb_manifest.avb.is_some() {
-                    ", AVB signed"
-                } else {
-                    ""
-                },
+                avb_pack_status_note(vb_manifest.avb.as_ref(), args.key.as_deref()),
                 out_path.display()
             );
             Ok(())
@@ -1289,11 +1507,7 @@ fn run_pack(args: PackArgs) -> Result<()> {
                 "Packed dtbo (v{}, {} bytes{}) -> {}",
                 dtbo_manifest.version,
                 final_bytes.len(),
-                if dtbo_manifest.avb.is_some() {
-                    ", AVB signed"
-                } else {
-                    ""
-                },
+                avb_pack_status_note(dtbo_manifest.avb.as_ref(), args.key.as_deref()),
                 out_path.display()
             );
             Ok(())
@@ -1322,6 +1536,9 @@ fn run_pack(args: PackArgs) -> Result<()> {
                     &out_path,
                     args.key.as_deref(),
                 )?;
+                if summary.signed && args.key.is_none() {
+                    info!("hint: pass --key <PEM/PK8> to specify a private key");
+                }
                 info!(
                     "Packed OTA zip ({} partition(s), {} bytes, payload @ {} [4096-aligned]{}) -> {}",
                     summary.partition_count,
@@ -1341,6 +1558,9 @@ fn run_pack(args: PackArgs) -> Result<()> {
                     &out_path,
                     args.key.as_deref(),
                 )?;
+                if summary.signed && args.key.is_none() {
+                    info!("hint: pass --key <PEM/PK8> to specify a private key");
+                }
                 info!(
                     "Packed OTA payload ({} partition(s), {} bytes{}) -> {}",
                     summary.partition_count,
@@ -1349,6 +1569,32 @@ fn run_pack(args: PackArgs) -> Result<()> {
                     out_path.display()
                 );
             }
+            Ok(())
+        }
+        AmgManifest::LegacyOta(legacy_manifest) => {
+            let signed = legacy_manifest.jar_signed
+                || legacy_manifest.whole_file_signed
+                || args.key.is_some();
+            let zip_size =
+                pack_legacy_ota_file(&args.dir, legacy_manifest, &out_path, args.key.as_deref())?;
+            if signed && args.key.is_none() {
+                info!("hint: pass --key <PEM/PK8> to specify a private key");
+            }
+            let sig_note = match (
+                legacy_manifest.jar_signed || args.key.is_some(),
+                legacy_manifest.whole_file_signed || args.key.is_some(),
+            ) {
+                (true, true) => ", JAR + SignApk whole-file signed",
+                (true, false) => ", JAR signed",
+                (false, true) => ", SignApk whole-file signed",
+                (false, false) => ", unsigned",
+            };
+            info!(
+                "Packed legacy OTA ({} bytes{}) -> {}",
+                zip_size,
+                sig_note,
+                out_path.display()
+            );
             Ok(())
         }
     }
@@ -1627,6 +1873,7 @@ mod tests {
             dtb: Vec::new(),
             boot_signature: Vec::new(),
             gki_signature: Vec::new(),
+            id_includes_recovery_dtbo: false,
             original_size: 0,
         };
 
@@ -1893,6 +2140,7 @@ mod tests {
             dtb: Vec::new(),
             boot_signature: Vec::new(),
             gki_signature: Vec::new(),
+            id_includes_recovery_dtbo: false,
             original_size: 0,
         };
 

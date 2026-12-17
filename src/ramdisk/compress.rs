@@ -32,14 +32,19 @@ pub enum CompressionFormat {
 }
 
 /// Detect a valid LZMA-Alone (`.lzma`) 13-byte header:
-/// `[props: 1B (0x5d for standard lc=3,lp=0,pb=2)][dict_size: 4B LE][uncompressed_size: 8B LE]`.
+/// `[props: 1B (<225, e.g. 0x5d for lc=3,lp=0,pb=2)][dict_size: 4B LE][uncompressed_size: 8B LE][range_init: 0x00]`.
 fn is_lzma_alone_header(data: &[u8]) -> bool {
-    if data.len() < 13 || data[0] != 0x5D {
+    if data.len() < 14 || data[0] >= 225 || data[13] != 0x00 {
+        return false;
+    }
+    if data.starts_with(b"070701") || data.starts_with(b"070702") {
         return false;
     }
     let dict_size = u32::from_le_bytes(data[1..5].try_into().unwrap());
     let uncomp_size = u64::from_le_bytes(data[5..13].try_into().unwrap());
-    let dict_ok = (4096..=256 * 1024 * 1024).contains(&dict_size);
+    let dict_shape_ok =
+        dict_size.is_power_of_two() || (dict_size % 3 == 0 && (dict_size / 3).is_power_of_two());
+    let dict_ok = (4096..=256 * 1024 * 1024).contains(&dict_size) && dict_shape_ok;
     let size_ok = uncomp_size == u64::MAX || uncomp_size <= 2 * 1024 * 1024 * 1024;
     dict_ok && size_ok
 }
@@ -642,32 +647,53 @@ fn lz4_compress_bound(input_size: usize) -> usize {
     input_size + (input_size / 255) + 16
 }
 
-/// Compress into Android/Linux `lz4 -l -12 --favor-decSpeed` legacy stream format (8 MiB blocks).
-fn compress_lz4_legacy(data: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(data.len().min(1024 * 1024) + 16);
-    out.extend_from_slice(&MAGIC_LZ4_LEGACY);
-
-    for chunk in data.chunks(LZ4_LEGACY_BLOCK_SIZE) {
-        let src_len = lz4_sys::c_int::try_from(chunk.len())
-            .map_err(|_| AmgError::Compression("lz4_legacy block exceeds c_int".to_string()))?;
-        let max_dst = lz4_sys::c_int::try_from(lz4_compress_bound(chunk.len()))
-            .map_err(|_| AmgError::Compression("lz4_legacy bound exceeds c_int".to_string()))?;
-        let mut compressed = vec![0u8; max_dst as usize];
-        let written = unsafe {
+fn compress_lz4_legacy_block(chunk: &[u8], level: u8) -> Result<Vec<u8>> {
+    let src_len = lz4_sys::c_int::try_from(chunk.len())
+        .map_err(|_| AmgError::Compression("lz4_legacy block exceeds c_int".to_string()))?;
+    let max_dst = lz4_sys::c_int::try_from(lz4_compress_bound(chunk.len()))
+        .map_err(|_| AmgError::Compression("lz4_legacy bound exceeds c_int".to_string()))?;
+    let mut compressed = vec![0u8; max_dst as usize];
+    let written = if level <= 2 {
+        unsafe {
+            lz4_sys::LZ4_compress_default(
+                chunk.as_ptr() as *const lz4_sys::c_char,
+                compressed.as_mut_ptr() as *mut lz4_sys::c_char,
+                src_len,
+                max_dst,
+            )
+        }
+    } else {
+        let hc_level = level.clamp(3, 12) as lz4_sys::c_int;
+        unsafe {
             lz4_sys::LZ4_compress_HC(
                 chunk.as_ptr() as *const lz4_sys::c_char,
                 compressed.as_mut_ptr() as *mut lz4_sys::c_char,
                 src_len,
                 max_dst,
-                LZ4_LEGACY_HC_LEVEL,
+                hc_level,
             )
-        };
-        if written <= 0 {
-            return Err(AmgError::Compression(
-                "LZ4_compress_HC failed".to_string(),
-            ));
         }
-        compressed.truncate(written as usize);
+    };
+    if written <= 0 {
+        return Err(AmgError::Compression(if level <= 2 {
+            "LZ4_compress_default failed".to_string()
+        } else {
+            "LZ4_compress_HC failed".to_string()
+        }));
+    }
+    compressed.truncate(written as usize);
+    Ok(compressed)
+}
+
+/// Compress into Android/Linux `lz4 -l -<level>` legacy stream format (8 MiB blocks).
+/// Level `1..=2` uses fast `LZ4_compress_default` (`lz4 -l -1`); level `3..=12` uses
+/// `LZ4_compress_HC` (`lz4 -l -12` by default).
+pub fn compress_lz4_legacy_level(data: &[u8], level: u8) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len().min(1024 * 1024) + 16);
+    out.extend_from_slice(&MAGIC_LZ4_LEGACY);
+
+    for chunk in data.chunks(LZ4_LEGACY_BLOCK_SIZE) {
+        let compressed = compress_lz4_legacy_block(chunk, level)?;
         let len_u32 = u32::try_from(compressed.len())
             .map_err(|_| AmgError::Compression("lz4_legacy block exceeds u32".to_string()))?;
         out.extend_from_slice(&len_u32.to_le_bytes());
@@ -675,6 +701,160 @@ fn compress_lz4_legacy(data: &[u8]) -> Result<Vec<u8>> {
     }
 
     Ok(out)
+}
+
+/// Compress into Android/Linux `lz4 -l -12 --favor-decSpeed` legacy stream format (8 MiB blocks).
+fn compress_lz4_legacy(data: &[u8]) -> Result<Vec<u8>> {
+    compress_lz4_legacy_level(data, LZ4_LEGACY_HC_LEVEL as u8)
+}
+
+/// Detect whether an LZ4 legacy stream was compressed with fast mode (`lz4 -l -1` /
+/// `LZ4_compress_default`) by comparing the first 8 MiB block. Returns `Some(1)` for fast
+/// mode, or `None` to keep the default AOSP HC-12 level.
+pub fn detect_lz4_legacy_level(compressed_data: &[u8], raw_cpio: &[u8]) -> Option<u8> {
+    if compressed_data.len() < 8
+        || !compressed_data.starts_with(&MAGIC_LZ4_LEGACY)
+        || raw_cpio.is_empty()
+    {
+        return None;
+    }
+    let block_len = u32::from_le_bytes(compressed_data[4..8].try_into().ok()?) as usize;
+    if block_len == 0 || 8usize.checked_add(block_len)? > compressed_data.len() {
+        return None;
+    }
+    let first_chunk = &raw_cpio[..raw_cpio.len().min(LZ4_LEGACY_BLOCK_SIZE)];
+    let fast_block = compress_lz4_legacy_block(first_chunk, 1).ok()?;
+    if fast_block.as_slice() == &compressed_data[8..8 + block_len] {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// Integrity check type stored in the XZ Stream Header Flags (spec §2.1.1.2).
+///
+/// Linux kernel's built-in XZ Embedded decoder (`lib/xz/xz_dec_stream.c`) only supports
+/// `None` and `Crc32` (not `Crc64`), so `Crc32` is used as the default when repacking
+/// Android ramdisks unless the original stream specified another check type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum XzCheck {
+    None,
+    Crc32,
+    Crc64,
+    Sha256,
+}
+
+impl XzCheck {
+    fn to_lzma_check_type(self) -> lzma_rust2::CheckType {
+        match self {
+            Self::None => lzma_rust2::CheckType::None,
+            Self::Crc32 => lzma_rust2::CheckType::Crc32,
+            Self::Crc64 => lzma_rust2::CheckType::Crc64,
+            Self::Sha256 => lzma_rust2::CheckType::Sha256,
+        }
+    }
+
+    /// CLI name accepted by `xz --check=<name>`.
+    pub fn as_cli_name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Crc32 => "crc32",
+            Self::Crc64 => "crc64",
+            Self::Sha256 => "sha256",
+        }
+    }
+}
+
+/// Detect the XZ integrity check type from the 12-byte XZ Stream Header (byte 7).
+pub fn detect_xz_check(data: &[u8]) -> Option<XzCheck> {
+    if data.len() < 12 || !data.starts_with(&MAGIC_XZ) || data[6] != 0x00 {
+        return None;
+    }
+    match data[7] {
+        0x00 => Some(XzCheck::None),
+        0x01 => Some(XzCheck::Crc32),
+        0x04 => Some(XzCheck::Crc64),
+        0x0A => Some(XzCheck::Sha256),
+        _ => None,
+    }
+}
+
+fn read_xz_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    for i in 0..9 {
+        let b = *buf.get(*pos)?;
+        *pos += 1;
+        val |= u64::from(b & 0x7F) << (i * 7);
+        if b & 0x80 == 0 {
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Detect the XZ LZMA2 compression preset (0..=9) from the first Block Header's
+/// LZMA2 filter dictionary-size property byte (XZ File Format §3.1, §5.3.1).
+///
+/// Returns `None` if the stream has no blocks, uses a non-standard dictionary size,
+/// or uses the default preset `6` (8 MiB dictionary).
+pub fn detect_xz_preset(data: &[u8]) -> Option<u8> {
+    if data.len() < 16 || !data.starts_with(&MAGIC_XZ) {
+        return None;
+    }
+    let encoded_hdr_size = data[12];
+    if encoded_hdr_size == 0 {
+        return None;
+    }
+    let hdr_len = (usize::from(encoded_hdr_size) + 1) * 4;
+    if data.len() < 12 + hdr_len || hdr_len < 8 {
+        return None;
+    }
+    // Block header body excluding its trailing 4-byte CRC32.
+    let hdr = &data[12..12 + hdr_len - 4];
+    let flags = hdr[1];
+    let num_filters = usize::from(flags & 0x03) + 1;
+    let has_compressed_size = (flags & 0x40) != 0;
+    let has_uncompressed_size = (flags & 0x80) != 0;
+
+    let mut pos = 2usize;
+    if has_compressed_size {
+        read_xz_varint(hdr, &mut pos)?;
+    }
+    if has_uncompressed_size {
+        read_xz_varint(hdr, &mut pos)?;
+    }
+    for _ in 0..num_filters {
+        let filter_id = read_xz_varint(hdr, &mut pos)?;
+        let props_size = usize::try_from(read_xz_varint(hdr, &mut pos)?).ok()?;
+        if pos.checked_add(props_size)? > hdr.len() {
+            return None;
+        }
+        if filter_id == 0x21 && props_size == 1 {
+            let prop = hdr[pos];
+            if prop > 40 {
+                return None;
+            }
+            let dict_size: u32 = if prop == 40 {
+                u32::MAX
+            } else {
+                (2u32 | u32::from(prop & 1)) << (prop / 2 + 11)
+            };
+            return match dict_size {
+                262_144 => Some(0),    // 256 KiB
+                1_048_576 => Some(1),  // 1 MiB
+                2_097_152 => Some(2),  // 2 MiB
+                4_194_304 => Some(4),  // 4 MiB
+                8_388_608 => None,     // 8 MiB (default preset 6)
+                16_777_216 => Some(7), // 16 MiB
+                33_554_432 => Some(8), // 32 MiB
+                67_108_864 => Some(9), // 64 MiB
+                _ => None,
+            };
+        }
+        pos += props_size;
+    }
+    None
 }
 
 fn decompress_xz(data: &[u8]) -> Result<Vec<u8>> {
@@ -686,8 +866,11 @@ fn decompress_xz(data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn compress_xz(data: &[u8]) -> Result<Vec<u8>> {
-    let mut writer = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(6))
+/// Compress `data` into an `.xz` stream using the specified integrity check type and preset (0..=9).
+pub fn compress_xz_with_options(data: &[u8], check: XzCheck, preset: u8) -> Result<Vec<u8>> {
+    let mut options = lzma_rust2::XzOptions::with_preset(u32::from(preset.min(9)));
+    options.set_check_sum_type(check.to_lzma_check_type());
+    let mut writer = lzma_rust2::XzWriter::new(Vec::new(), options)
         .map_err(|e| AmgError::Compression(format!("xz compress init failed: {e}")))?;
     writer
         .write_all(data)
@@ -695,6 +878,110 @@ fn compress_xz(data: &[u8]) -> Result<Vec<u8>> {
     writer
         .finish()
         .map_err(|e| AmgError::Compression(format!("xz compress finish failed: {e}")))
+}
+
+/// Try compressing `data` with the host `xz` binary (`xz -T1 -<preset> --check=<check> -c`).
+///
+/// Using single-threaded `-T1` is essential so XZ Utils 5.x emits a 12-byte single-threaded
+/// Block Header matching AOSP/LineageOS images rather than a 20-byte multi-threaded Block Header.
+/// Returns `Ok(None)` if `xz` is not installed on the host.
+pub fn compress_xz_with_host(data: &[u8], check: XzCheck, preset: u8) -> Result<Option<Vec<u8>>> {
+    use std::process::{Command, Stdio};
+
+    let Ok(ver_out) = Command::new("xz").arg("--version").output() else {
+        return Ok(None);
+    };
+    if !ver_out.status.success() {
+        return Ok(None);
+    }
+
+    let preset_flag = format!("-{}", preset.min(9));
+    let check_flag = format!("--check={}", check.as_cli_name());
+    let mut child = Command::new("xz")
+        .args(["-T1", &preset_flag, &check_flag, "-c"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| AmgError::Compression(format!("failed to spawn host xz: {e}")))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| AmgError::Compression("failed to open host xz stdin".to_string()))?;
+
+    let output = std::thread::scope(|s| -> Result<Vec<u8>> {
+        let writer = s.spawn(move || {
+            let res = stdin.write_all(data);
+            drop(stdin);
+            res
+        });
+        let out = child
+            .wait_with_output()
+            .map_err(|e| AmgError::Compression(format!("host xz wait failed: {e}")))?;
+        let write_res = writer
+            .join()
+            .map_err(|_| AmgError::Compression("host xz writer thread panicked".to_string()))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(AmgError::Compression(format!(
+                "host xz failed (exit {:?}): {}",
+                out.status.code(),
+                stderr.trim()
+            )));
+        }
+        write_res.map_err(|e| AmgError::Compression(format!("host xz stdin write failed: {e}")))?;
+        Ok(out.stdout)
+    })?;
+
+    Ok(Some(output))
+}
+
+/// Compress `data` into an `.xz` stream using preset 6 and the specified integrity check type.
+pub fn compress_xz_with_check(data: &[u8], check: XzCheck) -> Result<Vec<u8>> {
+    compress_xz_with_options(data, check, 6)
+}
+
+fn compress_xz(data: &[u8]) -> Result<Vec<u8>> {
+    compress_xz_with_options(data, XzCheck::Crc32, 6)
+}
+
+/// Header parameters extracted from a 13-byte LZMA-Alone (`.lzma`) header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LzmaHeaderParams {
+    pub dict_size: u32,
+    pub lc: u8,
+    pub lp: u8,
+    pub pb: u8,
+    /// Whether the original header stored a known uncompressed size (`!= u64::MAX`)
+    /// rather than streaming unknown size (`0xFFFFFFFFFFFFFFFF`).
+    #[serde(default)]
+    pub known_size: bool,
+}
+
+/// Parse the 13-byte LZMA-Alone header (`props` -> `lc/lp/pb`, `dict_size`, and whether
+/// uncompressed size is known or streaming `u64::MAX`).
+pub fn detect_lzma_header(data: &[u8]) -> Option<LzmaHeaderParams> {
+    if data.len() < 13 {
+        return None;
+    }
+    let props = data[0];
+    if props >= 225 {
+        return None;
+    }
+    let lc = props % 9;
+    let rem = props / 9;
+    let lp = rem % 5;
+    let pb = rem / 5;
+    let dict_size = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+    let uncomp_size = u64::from_le_bytes(data[5..13].try_into().ok()?);
+    Some(LzmaHeaderParams {
+        dict_size,
+        lc,
+        lp,
+        pb,
+        known_size: uncomp_size != u64::MAX,
+    })
 }
 
 fn decompress_lzma(data: &[u8]) -> Result<Vec<u8>> {
@@ -705,6 +992,28 @@ fn decompress_lzma(data: &[u8]) -> Result<Vec<u8>> {
         .read_to_end(&mut out)
         .map_err(|e| AmgError::Compression(format!("lzma decompress failed: {e}")))?;
     Ok(out)
+}
+
+/// Compress `data` into an LZMA-Alone (`.lzma`) stream preserving the given 13-byte header parameters.
+pub fn compress_lzma_with_params(data: &[u8], params: LzmaHeaderParams) -> Result<Vec<u8>> {
+    let mut options = lzma_rust2::LzmaOptions::with_preset(6);
+    options.dict_size = params.dict_size.max(4096);
+    options.lc = u32::from(params.lc);
+    options.lp = u32::from(params.lp);
+    options.pb = u32::from(params.pb);
+    let header_size = if params.known_size {
+        Some(data.len() as u64)
+    } else {
+        None
+    };
+    let mut writer = lzma_rust2::LzmaWriter::new_use_header(Vec::new(), &options, header_size)
+        .map_err(|e| AmgError::Compression(format!("lzma compress init failed: {e}")))?;
+    writer
+        .write_all(data)
+        .map_err(|e| AmgError::Compression(format!("lzma compress write failed: {e}")))?;
+    writer
+        .finish()
+        .map_err(|e| AmgError::Compression(format!("lzma compress finish failed: {e}")))
 }
 
 fn compress_lzma(data: &[u8]) -> Result<Vec<u8>> {

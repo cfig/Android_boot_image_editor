@@ -10,8 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::ramdisk::compress::{
-    compress, compress_gzip_level, compress_gzip_with_host_gnu, decompress, detect_gzip_encoder,
-    CompressionFormat, GzipEncoder,
+    compress, compress_gzip_level, compress_gzip_with_host_gnu, compress_lz4_legacy_level,
+    compress_lzma_with_params, compress_xz_with_host, compress_xz_with_options, decompress,
+    detect_gzip_encoder, detect_lz4_legacy_level, detect_lzma_header, detect_xz_check,
+    detect_xz_preset, CompressionFormat, GzipEncoder, LzmaHeaderParams, XzCheck,
 };
 use crate::ramdisk::cpio::{
     collect_entries_with_breaks, extract_entries_with_raw, parse_cpio_archive,
@@ -38,6 +40,14 @@ pub struct RamdiskManifest {
     pub gzip_encoder: Option<GzipEncoder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gzip_level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lz4_level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xz_check: Option<XzCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xz_preset: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lzma_params: Option<LzmaHeaderParams>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub uppercase_hex: bool,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
@@ -61,12 +71,34 @@ pub fn unpack_ramdisk(compressed_data: &[u8], out_dir: &Path) -> Result<RamdiskM
     } else {
         (None, None)
     };
+    let lz4_level = if compression == CompressionFormat::Lz4Legacy {
+        detect_lz4_legacy_level(compressed_data, &raw_cpio)
+    } else {
+        None
+    };
+    let (xz_check, xz_preset) = if compression == CompressionFormat::Xz {
+        (
+            detect_xz_check(compressed_data),
+            detect_xz_preset(compressed_data),
+        )
+    } else {
+        (None, None)
+    };
+    let lzma_params = if compression == CompressionFormat::Lzma {
+        detect_lzma_header(compressed_data)
+    } else {
+        None
+    };
     let parsed = parse_cpio_archive(&raw_cpio)?;
     let entry_metas = extract_entries_with_raw(&parsed.entries, &parsed.raw_paths, out_dir)?;
     Ok(RamdiskManifest {
         compression,
         gzip_encoder,
         gzip_level,
+        lz4_level,
+        xz_check,
+        xz_preset,
+        lzma_params,
         uppercase_hex: parsed.options.uppercase_hex,
         pad_block_size: parsed.options.pad_block_size,
         trailing_nul_bytes: parsed.options.trailing_nul_bytes,
@@ -107,6 +139,32 @@ pub fn pack_ramdisk(ramdisk_dir: &Path, manifest: &RamdiskManifest) -> Result<Ve
         }
         tracing::info!("Ramdisk compression: gzip");
         return compress_gzip_level(&raw_cpio, level);
+    }
+    if manifest.compression == CompressionFormat::Lz4Legacy {
+        if let Some(level) = manifest.lz4_level {
+            return compress_lz4_legacy_level(&raw_cpio, level);
+        }
+    }
+    if manifest.compression == CompressionFormat::Xz {
+        let check = manifest.xz_check.unwrap_or(XzCheck::Crc32);
+        let preset = manifest.xz_preset.unwrap_or(6);
+        if let Some(host_xz) = compress_xz_with_host(&raw_cpio, check, preset)? {
+            tracing::info!(
+                "Ramdisk compression: xz (xz -T1 -{preset} --check={})",
+                check.as_cli_name()
+            );
+            return Ok(host_xz);
+        }
+        tracing::warn!(
+            "host `xz` not found; falling back to lzma-rust2 (preset={preset}, check={}).",
+            check.as_cli_name()
+        );
+        return compress_xz_with_options(&raw_cpio, check, preset);
+    }
+    if manifest.compression == CompressionFormat::Lzma {
+        if let Some(params) = manifest.lzma_params {
+            return compress_lzma_with_params(&raw_cpio, params);
+        }
     }
     compress(&raw_cpio, manifest.compression)
 }
@@ -444,5 +502,218 @@ mod tests {
         let (fmt, repacked_cpio) = decompress(&repacked_lzma).unwrap();
         assert_eq!(fmt, CompressionFormat::Lzma);
         assert_eq!(repacked_cpio, orig_cpio);
+    }
+
+    /// Regression test for https://github.com/cfig/Android_boot_image_editor/issues/187:
+    /// Detect LZ4 legacy fast mode (`lz4 -l -1` / `LZ4_compress_default`) during unpack,
+    /// record `lz4_level: 1` in `RamdiskManifest`, and reproduce the exact compressed stream
+    /// through genuine CPIO reconstruction + recompression after edit & restore.
+    #[test]
+    fn issue_187_lz4_legacy_fast_level_1_detection_and_roundtrip() {
+        // Construct a payload large enough that LZ4 fast (-1) and LZ4 HC (-12) differ in bytes.
+        let mut blob = Vec::new();
+        for i in 0..400u32 {
+            blob.extend_from_slice(
+                format!("vendor.ramdisk.prop.{i:03}=alpha-beta-gamma-{:02}\n", i % 17).as_bytes(),
+            );
+        }
+        let entries = vec![CpioEntry {
+            path: "default.prop".to_string(),
+            ino: 42,
+            mode: S_IFREG | 0o644,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            mtime: 0,
+            devmajor: 0,
+            devminor: 0,
+            rdevmajor: 0,
+            rdevminor: 0,
+            data: blob.clone(),
+        }];
+        let orig_cpio = write_cpio(&entries).unwrap();
+        let orig_fast_lz4 = compress_lz4_legacy_level(&orig_cpio, 1).unwrap();
+        let orig_hc12_lz4 = compress_lz4_legacy_level(&orig_cpio, 12).unwrap();
+        assert_ne!(
+            orig_fast_lz4, orig_hc12_lz4,
+            "test payload must distinguish LZ4 fast (-1) from HC (-12)"
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let fast_dir = tmp.path().join("fast");
+        let manifest_fast = unpack_ramdisk(&orig_fast_lz4, &fast_dir).unwrap();
+        assert_eq!(manifest_fast.compression, CompressionFormat::Lz4Legacy);
+        assert_eq!(manifest_fast.lz4_level, Some(1));
+
+        // Edit file -> genuinely rebuilt CPIO & LZ4 change.
+        let mut edited = blob.clone();
+        edited.extend_from_slice(b"edited=1\n");
+        fs::write(fast_dir.join("default.prop"), &edited).unwrap();
+        let edited_lz4 = pack_ramdisk(&fast_dir, &manifest_fast).unwrap();
+        assert_ne!(edited_lz4, orig_fast_lz4);
+
+        // Restore file -> genuinely rebuilt CPIO & LZ4 match original byte-for-byte.
+        fs::write(fast_dir.join("default.prop"), &blob).unwrap();
+        let restored_lz4 = pack_ramdisk(&fast_dir, &manifest_fast).unwrap();
+        assert_eq!(restored_lz4, orig_fast_lz4);
+
+        // HC-12 stream keeps default `lz4_level: None` and reproduces HC-12 byte-for-byte.
+        let hc_dir = tmp.path().join("hc12");
+        let manifest_hc = unpack_ramdisk(&orig_hc12_lz4, &hc_dir).unwrap();
+        assert_eq!(manifest_hc.lz4_level, None);
+        assert_eq!(pack_ramdisk(&hc_dir, &manifest_hc).unwrap(), orig_hc12_lz4);
+    }
+
+    /// Regression test for https://github.com/cfig/Android_boot_image_editor/issues/117:
+    /// Linux kernel's XZ Embedded decoder only supports `CRC32` (and `NONE`), not `CRC64`.
+    /// Verify `compress(..., Xz)` defaults to `CRC32`, `unpack_ramdisk` records the original
+    /// `xz_check` (including `none`, `crc32`, `crc64`, `sha256`), and `pack_ramdisk` preserves it.
+    #[test]
+    fn issue_117_xz_check_detection_preservation_and_crc32_default() {
+        let entries = vec![CpioEntry {
+            path: "default.prop".to_string(),
+            ino: 1,
+            mode: S_IFREG | 0o644,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            mtime: 0,
+            devmajor: 0,
+            devminor: 0,
+            rdevmajor: 0,
+            rdevminor: 0,
+            data: b"ro.debuggable=1\n".repeat(128),
+        }];
+        let orig_cpio = write_cpio(&entries).unwrap();
+
+        // Default `compress(..., Xz)` must emit CRC32 for Linux kernel compatibility.
+        let default_xz = compress(&orig_cpio, CompressionFormat::Xz).unwrap();
+        assert_eq!(detect_xz_check(&default_xz), Some(XzCheck::Crc32));
+
+        let tmp = TempDir::new().unwrap();
+        for check in [
+            XzCheck::None,
+            XzCheck::Crc32,
+            XzCheck::Crc64,
+            XzCheck::Sha256,
+        ] {
+            let orig_xz = compress_xz_with_options(&orig_cpio, check, 6).unwrap();
+            assert_eq!(detect_xz_check(&orig_xz), Some(check));
+            assert_eq!(detect_xz_preset(&orig_xz), None);
+
+            let dir = tmp.path().join(format!("xz_{check:?}"));
+            let manifest = unpack_ramdisk(&orig_xz, &dir).unwrap();
+            assert_eq!(manifest.compression, CompressionFormat::Xz);
+            assert_eq!(manifest.xz_check, Some(check));
+            assert_eq!(manifest.xz_preset, None);
+
+            // Roundtrip through JSON manifest (amg.json) and verify check type is preserved.
+            let json = serde_json::to_string(&manifest).unwrap();
+            let reloaded: RamdiskManifest = serde_json::from_str(&json).unwrap();
+            assert_eq!(reloaded.xz_check, Some(check));
+
+            let repacked = pack_ramdisk(&dir, &reloaded).unwrap();
+            assert_eq!(detect_xz_check(&repacked), Some(check));
+            assert_eq!(detect_xz_preset(&repacked), None);
+            assert_eq!(decompress(&repacked).unwrap().1, orig_cpio);
+        }
+
+        // Preset 8 (32 MiB LZMA2 dictionary, as in LineageOS Mi 5 gemini recovery.img)
+        // must be detected, persisted as `xz_preset: Some(8)`, and preserved on repack.
+        let orig_xz8 = compress_xz_with_host(&orig_cpio, XzCheck::Crc32, 8)
+            .unwrap()
+            .unwrap_or_else(|| compress_xz_with_options(&orig_cpio, XzCheck::Crc32, 8).unwrap());
+        assert_eq!(detect_xz_check(&orig_xz8), Some(XzCheck::Crc32));
+        assert_eq!(detect_xz_preset(&orig_xz8), Some(8));
+        let dir8 = tmp.path().join("xz_preset8");
+        let manifest8 = unpack_ramdisk(&orig_xz8, &dir8).unwrap();
+        assert_eq!(manifest8.xz_check, Some(XzCheck::Crc32));
+        assert_eq!(manifest8.xz_preset, Some(8));
+        let repacked8 = pack_ramdisk(&dir8, &manifest8).unwrap();
+        assert_eq!(detect_xz_preset(&repacked8), Some(8));
+        assert_eq!(repacked8, orig_xz8);
+
+        // Legacy/hand-written manifest omitting `xz_check` defaults to CRC32.
+        let dir_default = tmp.path().join("xz_omitted");
+        let mut manifest_omitted = unpack_ramdisk(&default_xz, &dir_default).unwrap();
+        manifest_omitted.xz_check = None;
+        let repacked_default = pack_ramdisk(&dir_default, &manifest_omitted).unwrap();
+        assert_eq!(detect_xz_check(&repacked_default), Some(XzCheck::Crc32));
+    }
+
+    /// Regression test for https://github.com/cfig/Android_boot_image_editor/issues/181:
+    /// Verify `unpack_ramdisk` / `pack_ramdisk` preserve the 13-byte LZMA-Alone header
+    /// parameters (`dict_size`, `lc`/`lp`/`pb`, and known vs streaming uncompressed size),
+    /// and update the header's known uncompressed size when ramdisk contents are edited.
+    #[test]
+    fn issue_181_lzma_header_params_dict_lclppb_and_known_size_preserved() {
+        let entries = vec![CpioEntry {
+            path: "default.prop".to_string(),
+            ino: 1,
+            mode: S_IFREG | 0o644,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            mtime: 0,
+            devmajor: 0,
+            devminor: 0,
+            rdevmajor: 0,
+            rdevminor: 0,
+            data: b"ro.debuggable=1\n".repeat(64),
+        }];
+        let orig_cpio = write_cpio(&entries).unwrap();
+        let tmp = TempDir::new().unwrap();
+
+        let cases = [
+            // Non-8MiB dict (16 MiB), non-default lc/lp/pb, known uncompressed size
+            LzmaHeaderParams {
+                dict_size: 16 * 1024 * 1024,
+                lc: 2,
+                lp: 1,
+                pb: 1,
+                known_size: true,
+            },
+            // Non-8MiB dict (4 MiB), default lc/lp/pb, streaming unknown size (u64::MAX)
+            LzmaHeaderParams {
+                dict_size: 4 * 1024 * 1024,
+                lc: 3,
+                lp: 0,
+                pb: 2,
+                known_size: false,
+            },
+        ];
+
+        for (idx, params) in cases.into_iter().enumerate() {
+            let orig_lzma = compress_lzma_with_params(&orig_cpio, params).unwrap();
+            assert_eq!(detect_lzma_header(&orig_lzma), Some(params));
+
+            let dir = tmp.path().join(format!("lzma_case_{idx}"));
+            let manifest = unpack_ramdisk(&orig_lzma, &dir).unwrap();
+            assert_eq!(manifest.compression, CompressionFormat::Lzma);
+            assert_eq!(manifest.lzma_params, Some(params));
+
+            let json = serde_json::to_string(&manifest).unwrap();
+            let reloaded: RamdiskManifest = serde_json::from_str(&json).unwrap();
+            assert_eq!(reloaded.lzma_params, Some(params));
+
+            let repacked = pack_ramdisk(&dir, &reloaded).unwrap();
+            assert_eq!(&repacked[..13], &orig_lzma[..13]);
+            assert_eq!(repacked, orig_lzma);
+
+            // Edit file -> known_size header must reflect the new uncompressed CPIO length,
+            // while streaming header stays u64::MAX.
+            let edited_content = b"ro.debuggable=1\n# edited line\n".repeat(80);
+            fs::write(dir.join("default.prop"), &edited_content).unwrap();
+            let edited_lzma = pack_ramdisk(&dir, &reloaded).unwrap();
+            let (_, edited_cpio) = decompress(&edited_lzma).unwrap();
+            assert_ne!(edited_cpio.len(), orig_cpio.len());
+            assert_eq!(detect_lzma_header(&edited_lzma), Some(params));
+            let hdr_size = u64::from_le_bytes(edited_lzma[5..13].try_into().unwrap());
+            if params.known_size {
+                assert_eq!(hdr_size, edited_cpio.len() as u64);
+            } else {
+                assert_eq!(hdr_size, u64::MAX);
+            }
+        }
     }
 }

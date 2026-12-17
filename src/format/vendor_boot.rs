@@ -135,6 +135,8 @@ pub struct VendorBootManifest {
     pub has_bootconfig: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avb: Option<AvbFooterConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samsung_trailer: Option<crate::format::SamsungTrailerManifest>,
     pub original_size: u64,
 }
 
@@ -167,6 +169,8 @@ pub struct VendorBootInspectInfo {
     pub bootconfig_preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avb: Option<AvbFooterInspectInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub samsung_trailer: Option<crate::format::SamsungTrailerInspectInfo>,
 }
 
 #[inline]
@@ -457,7 +461,31 @@ impl VendorBootImage {
             bootconfig_size: self.bootconfig.len(),
             bootconfig_preview,
             avb: None,
+            samsung_trailer: None,
         }
+    }
+
+    /// Compute the page-aligned byte length of this `vendor_boot` payload (where any trailing
+    /// vendor signature such as Samsung `SignerVer03` begins).
+    pub fn payload_end_offset(&self) -> usize {
+        let ps = self.page_size.max(2048) as usize;
+        let hdr_raw = if self.header_version == 4 {
+            VENDOR_BOOT_V4_HEADER_SIZE
+        } else {
+            VENDOR_BOOT_V3_HEADER_SIZE
+        };
+        let ramdisk_total: usize = self.ramdisks.iter().map(|r| r.data.len()).sum();
+        let mut total = page_align(hdr_raw, ps);
+        total += page_align(ramdisk_total, ps);
+        total += page_align(self.dtb.len(), ps);
+        if self.header_version == 4 {
+            if self.has_ramdisk_table {
+                let table_size = self.ramdisks.len() * VENDOR_RAMDISK_TABLE_ENTRY_SIZE;
+                total += page_align(table_size, ps);
+            }
+            total += page_align(self.bootconfig.len(), ps);
+        }
+        total
     }
 
     /// Serialize this `VendorBootImage` into valid AOSP v3 or v4 binary format.
@@ -632,6 +660,7 @@ impl VendorBootImage {
             dtb_entries,
             has_bootconfig: !self.bootconfig.is_empty(),
             avb: None,
+            samsung_trailer: None,
             original_size: self.original_size,
         })
     }

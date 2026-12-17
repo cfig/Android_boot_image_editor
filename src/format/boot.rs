@@ -57,8 +57,16 @@ pub struct BootImage {
     /// located after kernel/ramdisk and before the outer AVB footer.
     pub gki_signature: Vec<u8>,
 
+    /// Whether a v0 boot header's SHA-1 `id` field includes the 4th (`recovery_dtbo`, 0)
+    /// section as emitted by AOSP `mkbootimg.py` (Android 9+).
+    pub id_includes_recovery_dtbo: bool,
+
     /// Original total file size on disk (includes any trailing AVB footer/padding).
     pub original_size: u64,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Serializable manifest for `boot` / `init_boot` stored inside `amg.json`.
@@ -99,6 +107,8 @@ pub struct BootManifest {
     pub has_boot_signature: bool,
     #[serde(default)]
     pub has_gki_signature: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub id_includes_recovery_dtbo: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ramdisk: Option<RamdiskManifest>,
@@ -109,6 +119,10 @@ pub struct BootManifest {
     pub avb: Option<AvbFooterConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vb1: Option<crate::format::vb1::Vb1Config>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samsung_trailer: Option<crate::format::SamsungTrailerManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub htc_wrapper: Option<crate::format::HtcWrapperManifest>,
 
     pub original_size: u64,
 }
@@ -151,6 +165,10 @@ pub struct BootInspectInfo {
     pub avb: Option<AvbFooterInspectInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vb1: Option<crate::format::vb1::Vb1InspectInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub samsung_trailer: Option<crate::format::SamsungTrailerInspectInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub htc_wrapper: Option<crate::format::HtcWrapperInspectInfo>,
 }
 
 fn is_zero(v: &usize) -> bool {
@@ -383,6 +401,23 @@ impl BootImage {
             slice_section(data, &mut offset, recovery_dtbo_size, ps, "recovery_dtbo")?;
         let dtb = slice_section(data, &mut offset, dtb_size, ps, "dtb")?;
 
+        // AOSP `mkbootimg.py` (Android 9+) hashes the 4th (`recovery_dtbo`, 0) section into
+        // the boot header `id` even for header_version == 0, whereas older `mkbootimg` hashed
+        // only 3 sections (kernel, ramdisk, second). Detect which formula was used.
+        let id_includes_recovery_dtbo = if header_version == 0 {
+            let mut h = Sha1::new();
+            h.update(&kernel);
+            h.update((kernel.len() as u32).to_le_bytes());
+            h.update(&ramdisk);
+            h.update((ramdisk.len() as u32).to_le_bytes());
+            h.update(&second);
+            h.update((second.len() as u32).to_le_bytes());
+            h.update(0u32.to_le_bytes());
+            h.finalize().as_slice() == &data[576..596]
+        } else {
+            false
+        };
+
         Ok(Self {
             header_version,
             page_size,
@@ -402,6 +437,7 @@ impl BootImage {
             dtb,
             boot_signature: Vec::new(),
             gki_signature: Vec::new(),
+            id_includes_recovery_dtbo,
             original_size: data.len() as u64,
         })
     }
@@ -459,6 +495,7 @@ impl BootImage {
             dtb: Vec::new(),
             boot_signature,
             gki_signature,
+            id_includes_recovery_dtbo: false,
             original_size: data.len() as u64,
         })
     }
@@ -511,6 +548,8 @@ impl BootImage {
             gki_signatures,
             avb: None,
             vb1: None,
+            samsung_trailer: None,
+            htc_wrapper: None,
         }
     }
 
@@ -594,7 +633,7 @@ impl BootImage {
         hasher.update((self.ramdisk.len() as u32).to_le_bytes());
         hasher.update(&self.second);
         hasher.update((self.second.len() as u32).to_le_bytes());
-        if self.header_version >= 1 {
+        if self.header_version >= 1 || self.id_includes_recovery_dtbo {
             hasher.update(&self.recovery_dtbo);
             hasher.update((self.recovery_dtbo.len() as u32).to_le_bytes());
         }
@@ -788,10 +827,13 @@ impl BootImage {
             has_dtb: !self.dtb.is_empty(),
             has_boot_signature: !self.boot_signature.is_empty(),
             has_gki_signature: !self.gki_signature.is_empty(),
+            id_includes_recovery_dtbo: self.id_includes_recovery_dtbo,
             ramdisk: ramdisk_manifest,
             dtb_entries,
             avb: None,
             vb1: None,
+            samsung_trailer: None,
+            htc_wrapper: None,
             original_size: self.original_size,
         })
     }
@@ -841,6 +883,7 @@ impl BootImage {
             dtb,
             boot_signature,
             gki_signature,
+            id_includes_recovery_dtbo: manifest.id_includes_recovery_dtbo,
             original_size: manifest.original_size,
         })
     }
@@ -1216,6 +1259,7 @@ mod tests {
                 dtb: Vec::new(),
                 boot_signature: Vec::new(),
                 gki_signature: Vec::new(),
+                id_includes_recovery_dtbo: false,
                 original_size: 0,
             },
             // v1
@@ -1238,6 +1282,7 @@ mod tests {
                 dtb: Vec::new(),
                 boot_signature: Vec::new(),
                 gki_signature: Vec::new(),
+                id_includes_recovery_dtbo: false,
                 original_size: 0,
             },
             // v2 (with dtb and long cmdline spanning extra_cmdline)
@@ -1260,6 +1305,7 @@ mod tests {
                 dtb: b"\xd0\x0d\xfe\xedFAKE_DTB".to_vec(),
                 boot_signature: Vec::new(),
                 gki_signature: Vec::new(),
+                id_includes_recovery_dtbo: false,
                 original_size: 0,
             },
             // v3
@@ -1282,6 +1328,7 @@ mod tests {
                 dtb: Vec::new(),
                 boot_signature: Vec::new(),
                 gki_signature: Vec::new(),
+                id_includes_recovery_dtbo: false,
                 original_size: 0,
             },
             // v4 boot.img with boot_signature
@@ -1304,6 +1351,7 @@ mod tests {
                 dtb: Vec::new(),
                 boot_signature: b"AVB0_FAKE_GKI_SIG".to_vec(),
                 gki_signature: Vec::new(),
+                id_includes_recovery_dtbo: false,
                 original_size: 0,
             },
             // v4 init_boot.img (kernel_size == 0)
@@ -1326,6 +1374,7 @@ mod tests {
                 dtb: Vec::new(),
                 boot_signature: Vec::new(),
                 gki_signature: Vec::new(),
+                id_includes_recovery_dtbo: false,
                 original_size: 0,
             },
         ];
@@ -1436,6 +1485,7 @@ mod tests {
             dtb: Vec::new(),
             boot_signature: Vec::new(),
             gki_signature: gki_16k.clone(),
+            id_includes_recovery_dtbo: false,
             original_size: 0,
         };
         let raw_with_gki = orig.to_bytes().unwrap();
@@ -1508,6 +1558,7 @@ mod tests {
             dtb: Vec::new(),
             boot_signature: Vec::new(),
             gki_signature: Vec::new(),
+            id_includes_recovery_dtbo: false,
             original_size: 0,
         };
         let raw_unsigned = base_boot.to_bytes().unwrap();
@@ -1598,6 +1649,7 @@ mod tests {
             dtb: Vec::new(),
             boot_signature: Vec::new(),
             gki_signature: Vec::new(),
+            id_includes_recovery_dtbo: false,
             original_size: 0,
         };
 

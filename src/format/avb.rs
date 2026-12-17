@@ -131,8 +131,17 @@ impl AvbFooter {
         if image_data.len() < AVB_FOOTER_SIZE {
             return None;
         }
-        let footer = &image_data[image_data.len() - AVB_FOOTER_SIZE..];
-        if &footer[0..4] != AVB_FOOTER_MAGIC {
+        let footer: &[u8; AVB_FOOTER_SIZE] =
+            image_data[image_data.len() - AVB_FOOTER_SIZE..].try_into().ok()?;
+        Self::parse_from_tail_bytes(footer, image_data.len() as u64)
+    }
+
+    /// Detect and parse an `AvbFooter` from a 64-byte tail buffer and total `image_size`.
+    pub fn parse_from_tail_bytes(
+        footer: &[u8; AVB_FOOTER_SIZE],
+        image_size: u64,
+    ) -> Option<Result<Self>> {
+        if image_size < AVB_FOOTER_SIZE as u64 || &footer[0..4] != AVB_FOOTER_MAGIC {
             return None;
         }
 
@@ -143,10 +152,10 @@ impl AvbFooter {
         let vbmeta_size = read_u64_be(footer, 28);
 
         let end = match vbmeta_offset.checked_add(vbmeta_size) {
-            Some(e) => e as usize,
+            Some(e) => e,
             None => return Some(Err(AmgError::Avb("AVB footer vbmeta offset overflow".into()))),
         };
-        if end > image_data.len() - AVB_FOOTER_SIZE {
+        if end > image_size - AVB_FOOTER_SIZE as u64 {
             return Some(Err(AmgError::Avb(format!(
                 "AVB footer vbmeta range ({vbmeta_offset}..{end}) out of bounds"
             ))));
@@ -1263,16 +1272,11 @@ impl VbmetaImage {
     }
 }
 
-/// Inspect an optional AVB footer attached to a `boot`/`init_boot`/`vendor_boot` image.
-pub fn inspect_avb_footer(image_data: &[u8]) -> Result<Option<AvbFooterInspectInfo>> {
-    let Some(footer_res) = AvbFooter::parse_from_image(image_data) else {
-        return Ok(None);
-    };
-    let footer = footer_res?;
-    let vb_start = footer.vbmeta_offset as usize;
-    let vb_end = vb_start + footer.vbmeta_size as usize;
-    let vb = VbmetaImage::parse(&image_data[vb_start..vb_end])?;
-
+/// Build an `AvbFooterInspectInfo` from an already-parsed `AvbFooter` and `VbmetaImage`.
+pub(crate) fn inspect_avb_footer_from_vbmeta(
+    footer: &AvbFooter,
+    vb: &VbmetaImage,
+) -> AvbFooterInspectInfo {
     let (partition_name, hash_algorithm) = vb
         .descriptors
         .iter()
@@ -1281,13 +1285,17 @@ pub fn inspect_avb_footer(image_data: &[u8]) -> Result<Option<AvbFooterInspectIn
                 Some(h.partition_name.clone()),
                 Some(h.hash_algorithm.clone()),
             )),
+            AvbDescriptor::Hashtree(ht) => Some((
+                Some(ht.partition_name.clone()),
+                Some(ht.hash_algorithm.clone()),
+            )),
             _ => None,
         })
         .unwrap_or((None, None));
 
     let key_info = identify_signing_key(vb.algorithm, &vb.public_key);
 
-    Ok(Some(AvbFooterInspectInfo {
+    AvbFooterInspectInfo {
         algorithm: vb.algorithm.as_str(),
         partition_name,
         hash_algorithm,
@@ -1299,7 +1307,19 @@ pub fn inspect_avb_footer(image_data: &[u8]) -> Result<Option<AvbFooterInspectIn
         signature_valid: vb.signature_valid,
         signing_key: key_info.label,
         public_key_sha1: key_info.sha1,
-    }))
+    }
+}
+
+/// Inspect an optional AVB footer attached to a `boot`/`init_boot`/`vendor_boot` image.
+pub fn inspect_avb_footer(image_data: &[u8]) -> Result<Option<AvbFooterInspectInfo>> {
+    let Some(footer_res) = AvbFooter::parse_from_image(image_data) else {
+        return Ok(None);
+    };
+    let footer = footer_res?;
+    let vb_start = footer.vbmeta_offset as usize;
+    let vb_end = vb_start + footer.vbmeta_size as usize;
+    let vb = VbmetaImage::parse(&image_data[vb_start..vb_end])?;
+    Ok(Some(inspect_avb_footer_from_vbmeta(&footer, &vb)))
 }
 
 /// Encode an `AvbPropertyDescriptor` (tag = 0) in AOSP big-endian format.

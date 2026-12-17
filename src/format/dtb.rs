@@ -214,10 +214,49 @@ pub fn unpack_dtb_blob(
     Ok(entries)
 }
 
+/// Resolve the binary `.dtb` bytes for a single DTB/DTBO entry:
+/// - If `<dts>` exists and either `<dtb>` is missing or `<dts>` SHA-256 changed, compile `<dts>` via `dtc`.
+/// - If `<dtb>` exists (and `<dts>` is unmodified or absent), reuse `<dtb>` for guaranteed 0-diff without `dtc`.
+/// - If neither exists, return an explicit error naming the missing files.
+pub fn resolve_dtb_entry_bytes(dtb_path: &Path, dts_info: Option<(&Path, &str)>) -> Result<Vec<u8>> {
+    if let Some((dts_path, orig_sha)) = dts_info {
+        if dts_path.is_file() {
+            if !dtb_path.is_file() {
+                return compile_dts_with_dtc(dts_path);
+            }
+            let current_dts = fs::read(dts_path)?;
+            let current_sha = hex::encode(Sha256::digest(&current_dts));
+            return if current_sha != orig_sha {
+                compile_dts_with_dtc(dts_path)
+            } else {
+                Ok(fs::read(dtb_path)?)
+            };
+        }
+    }
+
+    if dtb_path.is_file() {
+        return Ok(fs::read(dtb_path)?);
+    }
+
+    if let Some((dts_path, _)) = dts_info {
+        Err(AmgError::InvalidArgument(format!(
+            "missing both DTB '{}' and DTS '{}'",
+            dtb_path.display(),
+            dts_path.display()
+        )))
+    } else {
+        Err(AmgError::InvalidArgument(format!(
+            "missing DTB '{}'",
+            dtb_path.display()
+        )))
+    }
+}
+
 /// Repack a list of split DTB entries into a single concatenated DTB blob.
 ///
 /// For each entry:
-/// - If `<dts_file>` was modified by the user (SHA-256 changed), recompiles it via `dtc`.
+/// - If `<dts_file>` exists and either `<dtb_file>` was removed or `<dts_file>` was modified,
+///   recompiles `<dts_file>` via `dtc`.
 /// - Otherwise reuses the exact original binary `<dtb_file>` for guaranteed 0-byte diff
 ///   with zero external tool dependency.
 pub fn pack_dtb_blob(dir: &Path, entries: &[DtbEntryManifest]) -> Result<Vec<u8>> {
@@ -225,18 +264,7 @@ pub fn pack_dtb_blob(dir: &Path, entries: &[DtbEntryManifest]) -> Result<Vec<u8>
     for entry in entries {
         let dtb_path = dir.join(&entry.dtb_file);
         let dts_path = dir.join(&entry.dts_file);
-
-        let dtb_bytes = if dts_path.is_file() {
-            let current_dts = fs::read(&dts_path)?;
-            let current_sha = hex::encode(Sha256::digest(&current_dts));
-            if current_sha != entry.dts_sha256 {
-                compile_dts_with_dtc(&dts_path)?
-            } else {
-                fs::read(&dtb_path)?
-            }
-        } else {
-            fs::read(&dtb_path)?
-        };
+        let dtb_bytes = resolve_dtb_entry_bytes(&dtb_path, Some((&dts_path, &entry.dts_sha256)))?;
 
         out.extend_from_slice(&dtb_bytes);
         if !entry.trailing_gap_hex.is_empty() {
@@ -618,5 +646,53 @@ mod tests {
 
         let repacked = pack_dtb_blob(&out_dir, &entries).unwrap();
         assert_eq!(repacked, combined);
+    }
+
+    #[test]
+    fn pack_dtb_recompiles_unmodified_dts_when_dtb_missing() {
+        let tmp = TempDir::new().unwrap();
+        let seed_dts = tmp.path().join("seed.dts");
+        fs::write(
+            &seed_dts,
+            "/dts-v1/;\n\n/ {\n\tcompatible = \"amg,test\";\n\tmodel = \"AMG Test\";\n};\n",
+        )
+        .unwrap();
+        let Ok(orig_dtb) = compile_dts_with_dtc(&seed_dts) else {
+            // `dtc` not installed on this host; skip compiler verification.
+            return;
+        };
+
+        let out_dir = tmp.path().join("out");
+        let entries = unpack_dtb_blob(&orig_dtb, &out_dir, "dtb").unwrap();
+        let dtb_path = out_dir.join(&entries[0].dtb_file);
+        let dts_path = out_dir.join(&entries[0].dts_file);
+
+        // 1. Both exist, DTS unmodified -> reuses DTB
+        assert_eq!(pack_dtb_blob(&out_dir, &entries).unwrap(), orig_dtb);
+
+        // 2. DTB deleted, DTS unmodified -> recompiles from unmodified DTS via dtc
+        fs::remove_file(&dtb_path).unwrap();
+        let rebuilt_from_dts = pack_dtb_blob(&out_dir, &entries).unwrap();
+        assert_eq!(rebuilt_from_dts, orig_dtb);
+
+        // 3. Both deleted -> explicit error naming both missing files
+        let dts_backup = fs::read(&dts_path).unwrap();
+        fs::remove_file(&dts_path).unwrap();
+        let err = pack_dtb_blob(&out_dir, &entries).unwrap_err().to_string();
+        assert!(err.contains("missing both DTB"), "unexpected error: {err}");
+
+        // 4. DTB restored, DTS absent -> uses DTB
+        fs::write(&dtb_path, &orig_dtb).unwrap();
+        assert_eq!(pack_dtb_blob(&out_dir, &entries).unwrap(), orig_dtb);
+
+        // 5. DTB deleted, DTS modified -> recompiles modified DTS
+        fs::remove_file(&dtb_path).unwrap();
+        let mut modified_dts = String::from_utf8(dts_backup).unwrap();
+        modified_dts = modified_dts.replace("AMG Test", "AMG Edited");
+        fs::write(&dts_path, modified_dts).unwrap();
+        let edited_dtb = pack_dtb_blob(&out_dir, &entries).unwrap();
+        assert_ne!(edited_dtb, orig_dtb);
+        let edited_info = inspect_dtb_bytes(&edited_dtb).unwrap();
+        assert_eq!(edited_info.entries[0].model.as_deref(), Some("AMG Edited"));
     }
 }

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{AmgError, Result};
-use crate::format::avb_keys::DEFAULT_TESTKEY_RSA2048_PEM;
+use crate::format::avb_keys::{DEFAULT_OTA_TESTKEY_CERT_PEM, DEFAULT_OTA_TESTKEY_PEM};
 use crate::format::vb1::{
     build_minimal_self_signed_x509, der_integer_u64, der_tlv, ALG_SHA256_RSA_DER,
 };
@@ -952,7 +952,13 @@ pub fn pack_payload_file(
 
     let do_sign = manifest.signed || key_path.is_some();
     let signing_key = if do_sign {
-        Some(load_payload_rsa_key(key_path)?)
+        let key = load_payload_rsa_key(key_path)?;
+        let key_label = match key_path {
+            None => "AOSP testkey (testkey.pk8 + testkey.x509.pem)".to_string(),
+            Some(p) => format!("custom ({})", p.display()),
+        };
+        tracing::info!("OTA signing key: {key_label}");
+        Some(key)
     } else {
         None
     };
@@ -1138,8 +1144,11 @@ pub fn pack_ota_zip_file(
     let eocd_offset = zip.finish()?;
 
     // 5. Append Android Recovery whole-file PKCS#7 / CMS SignedData signature in EOCD comment.
-    let priv_key = load_payload_rsa_key(key_path)?;
-    sign_zip_whole_file(out_path, eocd_offset, &priv_key)?;
+    let (priv_key, cert_der, key_label) = load_ota_signing_key_and_cert(key_path)?;
+    if !payload_summary.signed {
+        tracing::info!("OTA signing key: {key_label}");
+    }
+    sign_zip_whole_file_with_cert(out_path, eocd_offset, &priv_key, &cert_der)?;
 
     let zip_size = fs::metadata(out_path)?.len();
     Ok(OtaZipPackSummary {
@@ -1419,50 +1428,154 @@ impl StreamingZipWriter {
     }
 }
 
-/// Sign `zip_path` with an Android Recovery whole-file PKCS#7 / CMS `SignedData` signature
-/// appended in the ZIP EOCD comment with the `0xFF 0xFF` footer marker.
-fn sign_zip_whole_file(zip_path: &Path, eocd_offset: u64, priv_key: &RsaPrivateKey) -> Result<()> {
-    // Hash zip[0 .. eocd_offset + 20] (everything up to, excluding, the 2-byte EOCD comment_len).
-    let signed_len = eocd_offset + 20;
-    let mut reader = BufReader::with_capacity(256 * 1024, File::open(zip_path)?);
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 256 * 1024];
-    let mut remaining = signed_len;
-    while remaining > 0 {
-        let to_read = (remaining as usize).min(buf.len());
-        reader.read_exact(&mut buf[..to_read])?;
-        hasher.update(&buf[..to_read]);
-        remaining -= to_read as u64;
-    }
-    drop(reader);
-
-    let digest = hasher.finalize();
-    let raw_sig = sign_rsa_pkcs1v15_prehash_sha256(priv_key, &digest)?;
+/// Build a deterministic self-signed X.509 DER certificate for a custom `priv_key`.
+pub(crate) fn build_ota_signing_cert_der(priv_key: &RsaPrivateKey) -> Result<Vec<u8>> {
     let spki_der = priv_key
         .to_public_key()
         .to_public_key_der()
         .map_err(|e| AmgError::Avb(format!("failed to encode RSA SPKI DER: {e}")))?;
-    let cert_der = build_minimal_self_signed_x509(priv_key, spki_der.as_bytes())?;
-    let pkcs7_der = build_pkcs7_signed_data_der(&cert_der, &raw_sig);
+    build_minimal_self_signed_x509(priv_key, spki_der.as_bytes())
+}
 
-    let comment_size = u16::try_from(pkcs7_der.len() + 6).map_err(|_| {
+/// Sign `zip_path` with an Android Recovery whole-file PKCS#7 / CMS `SignedData` signature
+/// using the supplied X.509 DER certificate `cert_der` (SHA-256).
+pub(crate) fn sign_zip_whole_file_with_cert(
+    zip_path: &Path,
+    eocd_offset: u64,
+    priv_key: &RsaPrivateKey,
+    cert_der: &[u8],
+) -> Result<()> {
+    sign_zip_whole_file_with_cert_alg(zip_path, eocd_offset, priv_key, cert_der, false, &[])
+}
+
+/// Sign `zip_path` with an Android Recovery whole-file PKCS#7 / CMS `SignedData` signature
+/// using either SHA-1 (`use_sha1 = true`, matching Android 8.x SignApk) or SHA-256,
+/// optionally preceded by a SignApk EOCD comment prefix (e.g. `b"signed by SignApk\0"`).
+pub(crate) fn sign_zip_whole_file_with_cert_alg(
+    zip_path: &Path,
+    eocd_offset: u64,
+    priv_key: &RsaPrivateKey,
+    cert_der: &[u8],
+    use_sha1: bool,
+    comment_prefix: &[u8],
+) -> Result<()> {
+    // Hash zip[0 .. eocd_offset + 20] (everything up to, excluding, the 2-byte EOCD comment_len).
+    let signed_len = eocd_offset + 20;
+    let mut reader = BufReader::with_capacity(256 * 1024, File::open(zip_path)?);
+    let mut buf = [0u8; 256 * 1024];
+    let mut remaining = signed_len;
+
+    let raw_sig = if use_sha1 {
+        let mut hasher = sha1::Sha1::new();
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            reader.read_exact(&mut buf[..to_read])?;
+            hasher.update(&buf[..to_read]);
+            remaining -= to_read as u64;
+        }
+        drop(reader);
+        let digest = hasher.finalize();
+        sign_rsa_pkcs1v15_prehash_sha1(priv_key, &digest)?
+    } else {
+        let mut hasher = Sha256::new();
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            reader.read_exact(&mut buf[..to_read])?;
+            hasher.update(&buf[..to_read]);
+            remaining -= to_read as u64;
+        }
+        drop(reader);
+        let digest = hasher.finalize();
+        sign_rsa_pkcs1v15_prehash_sha256(priv_key, &digest)?
+    };
+
+    let pkcs7_der = build_pkcs7_signed_data_der_with_alg(cert_der, &raw_sig, use_sha1);
+
+    let sig_start = u16::try_from(pkcs7_der.len() + 6).map_err(|_| {
+        AmgError::InvalidImage("PKCS#7 ZIP signature exceeds 64 KiB".to_string())
+    })?;
+    let comment_size = u16::try_from(comment_prefix.len() + pkcs7_der.len() + 6).map_err(|_| {
         AmgError::InvalidImage("PKCS#7 ZIP signature comment exceeds 64 KiB".to_string())
     })?;
 
     let mut file = fs::OpenOptions::new().read(true).write(true).open(zip_path)?;
     file.seek(SeekFrom::Start(eocd_offset + 20))?;
     file.write_all(&comment_size.to_le_bytes())?;
+    file.write_all(comment_prefix)?;
     file.write_all(&pkcs7_der)?;
     // Android Recovery 6-byte signature footer: [signature_start u16 LE][0xFF][0xFF][comment_size u16 LE]
-    file.write_all(&comment_size.to_le_bytes())?;
+    file.write_all(&sig_start.to_le_bytes())?;
     file.write_all(&[0xFF, 0xFF])?;
     file.write_all(&comment_size.to_le_bytes())?;
     file.flush()?;
     Ok(())
 }
 
-/// Build a DER-encoded PKCS#7 / CMS `ContentInfo` containing `SignedData` with SHA-256 + RSA.
-fn build_pkcs7_signed_data_der(cert_der: &[u8], raw_sig: &[u8]) -> Vec<u8> {
+/// Read one DER TLV starting at `pos`, returning `(tag, full_tlv_slice, value_slice, next_pos)`.
+fn read_der_tlv<'a>(buf: &'a [u8], pos: usize) -> Option<(u8, &'a [u8], &'a [u8], usize)> {
+    let tag = *buf.get(pos)?;
+    let len_byte = *buf.get(pos + 1)?;
+    let (val_start, val_len) = if (len_byte & 0x80) == 0 {
+        (pos + 2, usize::from(len_byte))
+    } else {
+        let count = usize::from(len_byte & 0x7F);
+        if count == 0 || count > 4 || pos + 2 + count > buf.len() {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in &buf[pos + 2..pos + 2 + count] {
+            len = (len << 8) | usize::from(b);
+        }
+        (pos + 2 + count, len)
+    };
+    let val_end = val_start.checked_add(val_len)?;
+    if val_end > buf.len() {
+        return None;
+    }
+    Some((tag, &buf[pos..val_end], &buf[val_start..val_end], val_end))
+}
+
+/// Extract `(issuer_der_tlv, serial_der_tlv)` from an X.509 DER `Certificate`.
+fn parse_x509_issuer_and_serial(cert_der: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (cert_tag, _, cert_body, _) = read_der_tlv(cert_der, 0)?;
+    if cert_tag != 0x30 {
+        return None;
+    }
+    let (tbs_tag, _, tbs_body, _) = read_der_tlv(cert_body, 0)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+    let mut pos = 0usize;
+    // Optional explicit [0] version
+    let (tag0, _, _, next0) = read_der_tlv(tbs_body, pos)?;
+    if tag0 == 0xA0 {
+        pos = next0;
+    }
+    // serialNumber (INTEGER)
+    let (ser_tag, ser_tlv, _, next_ser) = read_der_tlv(tbs_body, pos)?;
+    if ser_tag != 0x02 {
+        return None;
+    }
+    // signature (AlgorithmIdentifier SEQUENCE)
+    let (sig_tag, _, _, next_sig) = read_der_tlv(tbs_body, next_ser)?;
+    if sig_tag != 0x30 {
+        return None;
+    }
+    // issuer (Name SEQUENCE)
+    let (iss_tag, iss_tlv, _, _) = read_der_tlv(tbs_body, next_sig)?;
+    if iss_tag != 0x30 {
+        return None;
+    }
+    Some((iss_tlv.to_vec(), ser_tlv.to_vec()))
+}
+
+/// Build a DER-encoded PKCS#7 / CMS `ContentInfo` containing `SignedData` using either
+/// SHA-1 (`use_sha1 = true`, matching AOSP SignApk `sha1` + `rsaEncryption`) or SHA-256.
+pub(crate) fn build_pkcs7_signed_data_der_with_alg(
+    cert_der: &[u8],
+    raw_sig: &[u8],
+    use_sha1: bool,
+) -> Vec<u8> {
     const TAG_OCTET_STRING: u8 = 0x04;
     const TAG_OID: u8 = 0x06;
     const TAG_UTF8_STRING: u8 = 0x0C;
@@ -1473,35 +1586,52 @@ fn build_pkcs7_signed_data_der(cert_der: &[u8], raw_sig: &[u8]) -> Vec<u8> {
     let oid_signed_data = der_tlv(TAG_OID, &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02]);
     // OID 1.2.840.113549.1.7.1 (id-data)
     let oid_data = der_tlv(TAG_OID, &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01]);
+    // AlgorithmIdentifier for SHA-1 (1.3.14.3.2.26, NULL)
+    let alg_sha1: &[u8] = &[
+        0x30, 0x09, 0x06, 0x05, 0x2B, 0x0E, 0x03, 0x02, 0x1A, 0x05, 0x00,
+    ];
     // AlgorithmIdentifier for SHA-256 (2.16.840.1.101.3.4.2.1, NULL)
     let alg_sha256: &[u8] = &[
         0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00,
     ];
+    // AlgorithmIdentifier for rsaEncryption (1.2.840.113549.1.1.1, NULL) — RFC 5652 / SignApk
+    let alg_rsa_encryption: &[u8] = &[
+        0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00,
+    ];
 
-    // Issuer DN matching build_minimal_self_signed_x509 (CN=Android), serialNumber = 1
-    let mut atv = Vec::new();
-    atv.extend_from_slice(&der_tlv(TAG_OID, &[0x55, 0x04, 0x03]));
-    atv.extend_from_slice(&der_tlv(TAG_UTF8_STRING, b"Android"));
-    let issuer = der_tlv(TAG_SEQUENCE, &der_tlv(TAG_SET, &der_tlv(TAG_SEQUENCE, &atv)));
+    let digest_alg = if use_sha1 { alg_sha1 } else { alg_sha256 };
+    let sig_alg = if use_sha1 {
+        alg_rsa_encryption
+    } else {
+        ALG_SHA256_RSA_DER
+    };
+
+    let (issuer, serial) = parse_x509_issuer_and_serial(cert_der).unwrap_or_else(|| {
+        let mut atv = Vec::new();
+        atv.extend_from_slice(&der_tlv(TAG_OID, &[0x55, 0x04, 0x03]));
+        atv.extend_from_slice(&der_tlv(TAG_UTF8_STRING, b"Android"));
+        let fallback_issuer = der_tlv(TAG_SEQUENCE, &der_tlv(TAG_SET, &der_tlv(TAG_SEQUENCE, &atv)));
+        (fallback_issuer, der_integer_u64(1))
+    });
 
     let mut sid_body = Vec::new();
     sid_body.extend_from_slice(&issuer);
-    sid_body.extend_from_slice(&der_integer_u64(1));
+    sid_body.extend_from_slice(&serial);
     let sid = der_tlv(TAG_SEQUENCE, &sid_body);
 
     // SignerInfo
     let mut si_body = Vec::new();
     si_body.extend_from_slice(&der_integer_u64(1)); // version = 1
     si_body.extend_from_slice(&sid);
-    si_body.extend_from_slice(alg_sha256);
-    si_body.extend_from_slice(ALG_SHA256_RSA_DER);
+    si_body.extend_from_slice(digest_alg);
+    si_body.extend_from_slice(sig_alg);
     si_body.extend_from_slice(&der_tlv(TAG_OCTET_STRING, raw_sig));
     let signer_infos = der_tlv(TAG_SET, &der_tlv(TAG_SEQUENCE, &si_body));
 
     // SignedData
     let mut sd_body = Vec::new();
     sd_body.extend_from_slice(&der_integer_u64(1)); // version = 1
-    sd_body.extend_from_slice(&der_tlv(TAG_SET, alg_sha256)); // digestAlgorithms
+    sd_body.extend_from_slice(&der_tlv(TAG_SET, digest_alg)); // digestAlgorithms
     sd_body.extend_from_slice(&der_tlv(TAG_SEQUENCE, &oid_data)); // encapContentInfo
     sd_body.extend_from_slice(&der_tlv(0xA0, cert_der)); // certificates [0] IMPLICIT
     sd_body.extend_from_slice(&signer_infos);
@@ -1514,7 +1644,7 @@ fn build_pkcs7_signed_data_der(cert_der: &[u8], raw_sig: &[u8]) -> Vec<u8> {
     der_tlv(TAG_SEQUENCE, &ci_body)
 }
 
-fn crc32_ieee_update(crc: u32, bytes: &[u8]) -> u32 {
+pub(crate) fn crc32_ieee_update(crc: u32, bytes: &[u8]) -> u32 {
     let mut c = !crc;
     for &b in bytes {
         c ^= u32::from(b);
@@ -1529,7 +1659,7 @@ fn crc32_ieee_update(crc: u32, bytes: &[u8]) -> u32 {
     !c
 }
 
-fn base64_encode(input: &[u8]) -> String {
+pub(crate) fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -1553,25 +1683,114 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-fn load_payload_rsa_key(key_path: Option<&Path>) -> Result<RsaPrivateKey> {
-    let pem = match key_path {
-        Some(p) => fs::read_to_string(p)?,
-        None => DEFAULT_TESTKEY_RSA2048_PEM.to_string(),
+fn decode_pem_der(pem: &str) -> Result<Vec<u8>> {
+    let mut b64 = Vec::new();
+    for line in pem.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("-----") {
+            continue;
+        }
+        b64.extend_from_slice(t.as_bytes());
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
     };
-    RsaPrivateKey::from_pkcs8_pem(&pem)
-        .or_else(|_| RsaPrivateKey::from_pkcs1_pem(&pem))
-        .map_err(|e| AmgError::Avb(format!("failed to parse RSA private key PEM: {e}")))
+    let mut out = Vec::with_capacity(b64.len() * 3 / 4);
+    for chunk in b64.chunks(4) {
+        if chunk.len() < 4 {
+            return Err(AmgError::Avb("invalid PEM base64 length".to_string()));
+        }
+        let a = val(chunk[0]).ok_or_else(|| AmgError::Avb("invalid PEM base64 char".into()))?;
+        let b = val(chunk[1]).ok_or_else(|| AmgError::Avb("invalid PEM base64 char".into()))?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]).ok_or_else(|| AmgError::Avb("invalid PEM base64 char".into()))?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d =
+                    val(chunk[3]).ok_or_else(|| AmgError::Avb("invalid PEM base64 char".into()))?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
 }
 
-fn sign_rsa_pkcs1v15_sha256(key: &RsaPrivateKey, data: &[u8]) -> Vec<u8> {
+/// Load the OTA signing keypair `(RsaPrivateKey, cert_der, human_label)`:
+/// - When `key_path` is `None`, uses the bundled official AOSP `testkey.pk8` + `testkey.x509.pem`.
+/// - When `key_path` is `Some(path)`, loads the custom PEM/PK8 key and generates a matching X.509 cert.
+pub(crate) fn load_ota_signing_key_and_cert(
+    key_path: Option<&Path>,
+) -> Result<(RsaPrivateKey, Vec<u8>, String)> {
+    match key_path {
+        None => {
+            let key = load_payload_rsa_key(None)?;
+            let cert_der = decode_pem_der(DEFAULT_OTA_TESTKEY_CERT_PEM)?;
+            Ok((
+                key,
+                cert_der,
+                "AOSP testkey (testkey.pk8 + testkey.x509.pem)".to_string(),
+            ))
+        }
+        Some(p) => {
+            let key = load_payload_rsa_key(Some(p))?;
+            let cert_der = build_ota_signing_cert_der(&key)?;
+            Ok((key, cert_der, format!("custom ({})", p.display())))
+        }
+    }
+}
+
+pub(crate) fn load_payload_rsa_key(key_path: Option<&Path>) -> Result<RsaPrivateKey> {
+    let raw = match key_path {
+        Some(p) => fs::read(p)?,
+        None => DEFAULT_OTA_TESTKEY_PEM.as_bytes().to_vec(),
+    };
+    if let Ok(pem) = std::str::from_utf8(&raw) {
+        if let Ok(k) = RsaPrivateKey::from_pkcs8_pem(pem) {
+            return Ok(k);
+        }
+        if let Ok(k) = RsaPrivateKey::from_pkcs1_pem(pem) {
+            return Ok(k);
+        }
+    }
+    rsa::pkcs8::DecodePrivateKey::from_pkcs8_der(&raw)
+        .map_err(|e| AmgError::Avb(format!("failed to parse RSA private key (PEM/PK8): {e}")))
+}
+
+pub(crate) fn sign_rsa_pkcs1v15_sha256(key: &RsaPrivateKey, data: &[u8]) -> Vec<u8> {
     let sk = SigningKey::<Sha256>::new(key.clone());
     sk.sign(data).to_vec()
+}
+
+pub(crate) fn sign_rsa_pkcs1v15_sha1(key: &RsaPrivateKey, data: &[u8]) -> Result<Vec<u8>> {
+    let digest = sha1::Sha1::digest(data);
+    sign_rsa_pkcs1v15_prehash_sha1(key, &digest)
 }
 
 fn sign_rsa_pkcs1v15_prehash_sha256(key: &RsaPrivateKey, digest: &[u8]) -> Result<Vec<u8>> {
     use rsa::pkcs1v15::Pkcs1v15Sign;
     key.sign(Pkcs1v15Sign::new::<Sha256>(), digest)
         .map_err(|e| AmgError::Avb(format!("payload RSA signing failed: {e}")))
+}
+
+fn sign_rsa_pkcs1v15_prehash_sha1(key: &RsaPrivateKey, digest: &[u8]) -> Result<Vec<u8>> {
+    use rsa::pkcs1v15::Pkcs1v15Sign;
+    // RFC 3447 §9.2 DigestInfo prefix for SHA-1 (OID 1.3.14.3.2.26, NULL, OCTET STRING len 20)
+    const SHA1_DIGEST_INFO_PREFIX: [u8; 15] = [
+        0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2B, 0x0E, 0x03, 0x02, 0x1A, 0x05, 0x00, 0x04, 0x14,
+    ];
+    let mut digest_info = Vec::with_capacity(SHA1_DIGEST_INFO_PREFIX.len() + digest.len());
+    digest_info.extend_from_slice(&SHA1_DIGEST_INFO_PREFIX);
+    digest_info.extend_from_slice(digest);
+    key.sign(Pkcs1v15Sign::new_unprefixed(), &digest_info)
+        .map_err(|e| AmgError::Avb(format!("payload RSA SHA-1 signing failed: {e}")))
 }
 
 fn pb_write_varint(out: &mut Vec<u8>, mut v: u64) {
