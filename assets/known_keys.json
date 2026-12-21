@@ -256,5 +256,19 @@
     "manufacturer": "Synaptics",
     "algorithm": "SHA256_RSA4096",
     "sha1": "71f10a1fddbd1c7f73af17bb9ef06a80b90d2ba1"
+  },
+  {
+    "device": "Pixel 11 Pro XL (kodiak) vbmeta / boot / init_boot / vbmeta_vendor",
+    "manufacturer": "Google",
+    "algorithm": "MLDSA65",
+    "sha1": "f6407f2a31a9f8bb5d4a3606626eee5e7b57f19d",
+    "sha256": "47dd7fe7fa25141e6d211d9741d424ae16331a77df981e56daf21f59e29ab625"
+  },
+  {
+    "device": "Pixel 11 Pro XL (kodiak) vbmeta_system",
+    "manufacturer": "Google",
+    "algorithm": "MLDSA65",
+    "sha1": "9ea3e65ea07dbf1edaf078cffe7ed365cff06838",
+    "sha256": "5f88b7a5799391a1bb8bc018ee5d79c70157664e2007610d6f92f7f28290e444"
   }
 ]

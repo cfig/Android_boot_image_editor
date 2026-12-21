@@ -58,19 +58,22 @@ pub enum Commands {
     /// Inspect image metadata (header version, cmdline, sizes, AVB signature, etc.)
     Inspect(InspectArgs),
 
-    /// Unpack an image into a directory (auto-detects boot/init_boot/vendor_boot/vbmeta)
+    /// Unpack an image into a directory (auto-detects boot/init_boot/vendor_boot/vbmeta/frp)
     Unpack(UnpackArgs),
 
     /// Repack an unpacked directory and re-sign according to original AVB settings
     Pack(PackArgs),
 
     /// Pull a partition image from a connected Android device via adb
+    #[command(hide = true)]
     Pull(PullArgs),
 
     /// Flash an image to a connected Android device via adb or fastboot
+    #[command(hide = true)]
     Flash(FlashArgs),
 
     /// AVB helper commands (disable verity, update vbmeta hash descriptors)
+    #[command(hide = true)]
     Avb(AvbArgs),
 
     /// Generate shell completion scripts (bash/zsh/fish/powershell)
@@ -89,7 +92,15 @@ pub struct InspectArgs {
 
 #[derive(Debug, Args)]
 pub struct UnpackArgs {
-    /// Path to the Android image file (boot, init_boot, vendor_boot, vbmeta, dtbo, dtb, ramdisk, misc, sparse, payload.bin, ota.zip)
+    /// Skip discovery of vbmeta.img beside the input image
+    #[arg(long, conflicts_with = "vbmeta")]
+    pub no_vbmeta: bool,
+
+    /// Require a verified link to this vbmeta image
+    #[arg(long, value_name = "PATH")]
+    pub vbmeta: Option<PathBuf>,
+
+    /// Path to the Android image file (boot, init_boot, vendor_boot, vbmeta, dtbo, dtb, ramdisk, misc, frp, sparse, payload.bin, ota.zip)
     pub image: PathBuf,
 
     /// Output directory for unpacked contents
@@ -107,6 +118,14 @@ pub struct UnpackArgs {
 
 #[derive(Debug, Args)]
 pub struct PackArgs {
+    /// Pack only the main image without updating its linked vbmeta
+    #[arg(long, conflicts_with = "vbmeta_key")]
+    pub no_vbmeta: bool,
+
+    /// Private key for linked vbmeta (defaults to --key)
+    #[arg(long, value_name = "PATH")]
+    pub vbmeta_key: Option<PathBuf>,
+
     /// Directory containing amg.json and unpacked artifacts
     #[arg(default_value = DEFAULT_OUT_DIR)]
     pub dir: PathBuf,
@@ -224,13 +243,14 @@ pub struct AvbCertifyBootArgs {
 
 #[derive(Debug, Args)]
 #[command(
-    after_help = "Examples:\n  amg pull boot\n  amg pull init_boot\n  amg pull vendor_boot\n  amg pull vbmeta -o my_vbmeta.img\n\nNote: Pulling boot/init_boot/vendor_boot/recovery automatically pulls vbmeta.img too."
+    after_help = "Examples:\n  amg pull boot\n  amg pull frp\n  amg pull init_boot\n  amg pull vendor_boot\n  amg pull fdt -o device.dtb\n  amg pull vbmeta -o my_vbmeta.img\n\nNote: Pulling boot/init_boot/vendor_boot/vendor_kernel_boot/recovery automatically pulls vbmeta.img too.\n      Pulling `fdt` (or `devicetree`) extracts live /sys/firmware/fdt as .dtb + decompiled .dts."
 )]
 pub struct PullArgs {
-    /// Required partition name to pull (e.g. boot, init_boot, vendor_boot, vbmeta, dtbo)
+    /// Partition name with optional .img suffix (e.g. vendor_boot or vendor_boot.img), or fdt
+    #[arg(value_parser = parse_pull_target)]
     pub partition: String,
 
-    /// Output file path (defaults to ./<partition>.img)
+    /// Output file path (defaults to ./<partition>.img, or ./fdt.dtb for fdt/devicetree)
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
@@ -241,6 +261,14 @@ pub struct PullArgs {
     /// Explicit A/B slot suffix (_a, _b, or none; auto-detected by default)
     #[arg(long)]
     pub slot: Option<String>,
+}
+
+fn parse_pull_target(target: &str) -> Result<String, String> {
+    let name = target.strip_suffix(".img").unwrap_or(target);
+    if name.is_empty() {
+        return Err("missing partition name".into());
+    }
+    Ok(name.to_owned())
 }
 
 #[derive(Debug, Args)]
@@ -273,7 +301,12 @@ pub struct CompletionsArgs {
 
 /// Build the clap `Command` localized to `lang`.
 pub fn build_command(lang: Lang) -> Command {
-    let cmd = Cli::command();
+    let cmd = Cli::command().arg(
+        Arg::new("help-all")
+            .long("help-all")
+            .hide(true)
+            .action(ArgAction::HelpLong),
+    );
     match lang {
         Lang::En => cmd,
         Lang::ZhCn => localize_zh_cn(cmd),
@@ -282,7 +315,19 @@ pub fn build_command(lang: Lang) -> Command {
 
 /// Parse CLI arguments using localized help output.
 pub fn parse_localized(lang: Lang) -> Cli {
-    let matches = build_command(lang).get_matches();
+    // Clap renders help during parsing. Only opt in before the subcommand,
+    // so a literal --help-all in a subcommand's arguments cannot change help.
+    let mut cmd = build_command(lang);
+    let full_help = std::env::args_os()
+        .skip(1)
+        .take_while(|arg| arg != "--" && arg.as_encoded_bytes().starts_with(b"-"))
+        .any(|arg| arg == "--help-all");
+    if full_help {
+        for name in ["pull", "flash", "avb"] {
+            cmd = cmd.mut_subcommand(name, |sub| sub.hide(false));
+        }
+    }
+    let matches = cmd.get_matches();
     Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit())
 }
 
@@ -313,8 +358,10 @@ fn localize_zh_cn(cmd: Command) -> Command {
                 .mut_arg("json", |a| a.help("以 JSON 格式输出"))
         })
         .mut_subcommand("unpack", |sub| {
-            sub.about("解包镜像到指定目录（自动识别 boot/vendor_boot/vbmeta/dtbo/dtb/ramdisk/misc/sparse/payload.bin/ota.zip）")
+            sub.about("解包镜像到指定目录（自动识别 boot/vendor_boot/vbmeta/dtbo/dtb/ramdisk/misc/frp/sparse/payload.bin/ota.zip）")
                 .disable_help_flag(true)
+                .mut_arg("no_vbmeta", |a| a.help("不自动关联输入镜像同目录的 vbmeta.img"))
+                .mut_arg("vbmeta", |a| a.help("指定必须通过关联验证的 vbmeta 镜像"))
                 .mut_arg("image", |a| a.help("Android 镜像或 OTA 包文件路径"))
                 .mut_arg("output", |a| a.help("解包输出目录"))
                 .mut_arg("partitions", |a| {
@@ -327,6 +374,8 @@ fn localize_zh_cn(cmd: Command) -> Command {
         .mut_subcommand("pack", |sub| {
             sub.about("将解包目录重新打包并按原镜像 AVB 规范自动重签名")
                 .disable_help_flag(true)
+                .mut_arg("no_vbmeta", |a| a.help("仅打包主镜像，不更新关联的 vbmeta"))
+                .mut_arg("vbmeta_key", |a| a.help("关联 vbmeta 的私钥（默认使用 --key）"))
                 .mut_arg("dir", |a| a.help("包含 amg.json 和解包产物的目录"))
                 .mut_arg("output", |a| {
                     a.help("重打包输出路径（默认 <目录>/<名称>.repacked.img）")
@@ -337,15 +386,17 @@ fn localize_zh_cn(cmd: Command) -> Command {
                 })
         })
         .mut_subcommand("pull", |sub| {
-            sub.about("通过 adb 从已连接的 Android 设备拉取指定分区镜像（必须显式指定分区名）")
+            sub.about("通过 adb 从已连接的 Android 设备拉取指定分区镜像或运行时 Device Tree（/sys/firmware/fdt）")
                 .after_help(
-                    "示例:\n  amg pull boot\n  amg pull init_boot\n  amg pull vendor_boot\n  amg pull vbmeta -o my_vbmeta.img\n\n说明：拉取 boot/init_boot/vendor_boot/recovery 时会自动一并拉取 vbmeta.img。",
+                    "示例:\n  amg pull boot\n  amg pull frp\n  amg pull init_boot\n  amg pull vendor_boot\n  amg pull fdt -o device.dtb\n  amg pull vbmeta -o my_vbmeta.img\n\n说明：拉取 boot/init_boot/vendor_boot/vendor_kernel_boot/recovery 时会自动一并拉取 vbmeta.img；\n      拉取 fdt（或 devicetree）会直接提取运行设备的 /sys/firmware/fdt 并同步反编译为 .dts。",
                 )
                 .disable_help_flag(true)
                 .mut_arg("partition", |a| {
-                    a.help("必填：要拉取的分区名（如 boot、init_boot、vendor_boot、vbmeta、dtbo）")
+                    a.help("分区名可带 .img 后缀（如 vendor_boot 或 vendor_boot.img），也可指定 fdt")
                 })
-                .mut_arg("output", |a| a.help("输出文件路径（默认 ./<分区名>.img）"))
+                .mut_arg("output", |a| {
+                    a.help("输出文件路径（默认 ./<分区名>.img，fdt/devicetree 默认 ./fdt.dtb）")
+                })
                 .mut_arg("serial", |a| a.help("指定 adb 设备序列号"))
                 .mut_arg("slot", |a| {
                     a.help("显式指定 A/B 槽位（_a、_b 或 none；默认自动识别）")
@@ -524,6 +575,22 @@ mod tests {
     fn verbose_and_quiet_conflict() {
         let res = Cli::try_parse_from(["amg", "-v", "-q", "pack"]);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn pull_accepts_optional_image_suffix() {
+        for target in ["vendor_boot", "vendor_boot.img"] {
+            let cli = Cli::try_parse_from(["amg", "pull", target]).unwrap();
+            let Commands::Pull(args) = cli.command else {
+                panic!("expected pull command");
+            };
+            assert_eq!(args.partition, "vendor_boot");
+            assert_eq!(
+                crate::adb::default_pull_output(&args.partition),
+                PathBuf::from("vendor_boot.img")
+            );
+        }
+        assert!(Cli::try_parse_from(["amg", "pull", ".img"]).is_err());
     }
 
     #[test]

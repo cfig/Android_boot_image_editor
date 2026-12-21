@@ -136,6 +136,8 @@ pub struct VendorBootManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avb: Option<AvbFooterConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_vbmeta: Option<crate::format::avb::LinkedVbmeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub samsung_trailer: Option<crate::format::SamsungTrailerManifest>,
     pub original_size: u64,
 }
@@ -660,6 +662,7 @@ impl VendorBootImage {
             dtb_entries,
             has_bootconfig: !self.bootconfig.is_empty(),
             avb: None,
+            linked_vbmeta: None,
             samsung_trailer: None,
             original_size: self.original_size,
         })

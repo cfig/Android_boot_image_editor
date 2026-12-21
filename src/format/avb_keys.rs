@@ -1,5 +1,11 @@
-//! Built-in AOSP AVB test RSA private keys (Apache-2.0, from AOSP external/avb/test/data).
+//! Built-in AOSP AVB test private keys (Apache-2.0, from AOSP external/avb/test/data).
 //! Used by default when `--key` is not provided.
+
+// Public AOSP fixtures, never production credentials.
+pub const DEFAULT_TESTKEY_MLDSA65_PEM: &str =
+    include_str!("../../assets/avb/test/testkey_mldsa65.pem");
+pub const DEFAULT_TESTKEY_MLDSA87_PEM: &str =
+    include_str!("../../assets/avb/test/testkey_mldsa87.pem");
 
 pub const DEFAULT_TESTKEY_RSA2048_PEM: &str = r#"
 -----BEGIN RSA PRIVATE KEY-----

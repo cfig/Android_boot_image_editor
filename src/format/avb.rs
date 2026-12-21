@@ -12,7 +12,8 @@ use sha2::{Digest, Sha256, Sha512};
 
 use crate::error::{AmgError, Result};
 use crate::format::avb_keys::{
-    DEFAULT_TESTKEY_RSA2048_PEM, DEFAULT_TESTKEY_RSA4096_PEM, DEFAULT_TESTKEY_RSA8192_PEM,
+    DEFAULT_TESTKEY_MLDSA65_PEM, DEFAULT_TESTKEY_MLDSA87_PEM, DEFAULT_TESTKEY_RSA2048_PEM,
+    DEFAULT_TESTKEY_RSA4096_PEM, DEFAULT_TESTKEY_RSA8192_PEM,
 };
 
 pub const AVB_MAGIC: &[u8; 4] = b"AVB0";
@@ -41,6 +42,10 @@ pub enum AvbAlgorithmType {
     Sha512Rsa2048,
     Sha512Rsa4096,
     Sha512Rsa8192,
+    #[serde(rename = "MLDSA65")]
+    MlDsa65,
+    #[serde(rename = "MLDSA87")]
+    MlDsa87,
 }
 
 impl AvbAlgorithmType {
@@ -53,6 +58,8 @@ impl AvbAlgorithmType {
             4 => Ok(Self::Sha512Rsa2048),
             5 => Ok(Self::Sha512Rsa4096),
             6 => Ok(Self::Sha512Rsa8192),
+            7 => Ok(Self::MlDsa65),
+            8 => Ok(Self::MlDsa87),
             other => Err(AmgError::Avb(format!(
                 "unsupported AVB algorithm type: {other}"
             ))),
@@ -68,6 +75,8 @@ impl AvbAlgorithmType {
             Self::Sha512Rsa2048 => 4,
             Self::Sha512Rsa4096 => 5,
             Self::Sha512Rsa8192 => 6,
+            Self::MlDsa65 => 7,
+            Self::MlDsa87 => 8,
         }
     }
 
@@ -80,6 +89,8 @@ impl AvbAlgorithmType {
             Self::Sha512Rsa2048 => "SHA512_RSA2048",
             Self::Sha512Rsa4096 => "SHA512_RSA4096",
             Self::Sha512Rsa8192 => "SHA512_RSA8192",
+            Self::MlDsa65 => "MLDSA65",
+            Self::MlDsa87 => "MLDSA87",
         }
     }
 
@@ -90,9 +101,18 @@ impl AvbAlgorithmType {
         )
     }
 
+    fn mldsa_key_size(self) -> Option<usize> {
+        match self {
+            Self::MlDsa65 => Some(1952),
+            Self::MlDsa87 => Some(2592),
+            _ => None,
+        }
+    }
+
+    /// RSA modulus size, or zero for non-RSA algorithms.
     pub fn key_bits(self) -> usize {
         match self {
-            Self::None => 0,
+            Self::None | Self::MlDsa65 | Self::MlDsa87 => 0,
             Self::Sha256Rsa2048 | Self::Sha512Rsa2048 => 2048,
             Self::Sha256Rsa4096 | Self::Sha512Rsa4096 => 4096,
             Self::Sha256Rsa8192 | Self::Sha512Rsa8192 => 8192,
@@ -100,6 +120,9 @@ impl AvbAlgorithmType {
     }
 
     pub fn with_key_bits(self, bits: usize) -> Result<Self> {
+        if self.mldsa_key_size().is_some() {
+            return Err(AmgError::Avb("cannot change ML-DSA to an RSA key size".into()));
+        }
         let sha512 = self.is_sha512();
         match (sha512, bits) {
             (false, 2048) => Ok(Self::Sha256Rsa2048),
@@ -377,6 +400,17 @@ impl AvbDescriptor {
     }
 }
 
+/// Verified association stored in a partition workspace. All files are local.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedVbmeta {
+    pub partition_name: String,
+    pub descriptor_type: String,
+    pub descriptor_index: usize,
+    pub vbmeta_sha256: String,
+    pub image_sha256: String,
+    pub baseline_sha256: String,
+}
+
 /// Parsed AVB 2.0 VBMeta image (standalone `vbmeta.img` or embedded in a footer).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VbmetaImage {
@@ -402,9 +436,10 @@ const KNOWN_KEYS_JSON: &str = include_str!("../../assets/known_keys.json");
 struct KnownKeyEntry {
     device: String,
     manufacturer: String,
-    #[allow(dead_code)]
     algorithm: String,
     sha1: String,
+    #[serde(default)]
+    sha256: Option<String>,
 }
 
 fn known_keys_db() -> &'static [KnownKeyEntry] {
@@ -424,6 +459,16 @@ fn builtin_key_sha1s() -> &'static [(String, &'static str)] {
             if let Ok(key) = load_private_key_pem(pem) {
                 if let Ok(pk) = encode_avb_public_key(&key.to_public_key()) {
                     out.push((hex::encode(Sha1::digest(&pk)), name));
+                }
+            }
+        }
+        for (alg, name) in [
+            (AvbAlgorithmType::MlDsa65, "AOSP testkey_mldsa65"),
+            (AvbAlgorithmType::MlDsa87, "AOSP testkey_mldsa87"),
+        ] {
+            if let Ok((_, Some(key))) = resolve_signing_key(alg, None) {
+                if let Ok(pk) = key.public_blob() {
+                    out.push((hex::encode(Sha1::digest(pk)), name));
                 }
             }
         }
@@ -479,10 +524,13 @@ pub fn identify_signing_key(algorithm: AvbAlgorithmType, public_key: &[u8]) -> S
         }
     }
 
-    if let Some(entry) = known_keys_db()
-        .iter()
-        .find(|k| k.sha1.eq_ignore_ascii_case(&sha1))
-    {
+    if let Some(entry) = known_keys_db().iter().find(|k| {
+        k.sha1.eq_ignore_ascii_case(&sha1)
+            && k.sha256.as_ref().is_none_or(|hash| {
+                k.algorithm == algorithm.as_str()
+                    && hash.eq_ignore_ascii_case(&hex::encode(Sha256::digest(public_key)))
+            })
+    }) {
         return SigningKeyInfo {
             label: format!(
                 "known release key: '{}' by {}",
@@ -514,7 +562,7 @@ pub fn describe_signing_key_match(
         return Ok(("unsigned (NONE)".to_string(), true));
     };
 
-    let pk = encode_avb_public_key(&priv_key.to_public_key())?;
+    let pk = priv_key.public_blob()?;
     let new_sha1 = hex::encode(Sha1::digest(&pk));
     let new_label = match key_path {
         Some(p) => format!("custom key '{}' ({})", p.display(), effective_alg.as_str()),
@@ -697,12 +745,20 @@ mod ordered_props {
     }
 }
 
+fn default_required_libavb_version_major() -> u32 {
+    1
+}
+
 /// Serializable AVB footer configuration stored in `amg.json` during `amg unpack`
 /// so `amg pack` automatically re-signs with matching AVB parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AvbFooterConfig {
     pub partition_name: String,
     pub partition_size: u64,
+    #[serde(default = "default_required_libavb_version_major")]
+    pub required_libavb_version_major: u32,
+    #[serde(default)]
+    pub required_libavb_version_minor: u32,
     pub algorithm: AvbAlgorithmType,
     pub hash_algorithm: String,
     pub salt_hex: String,
@@ -904,9 +960,12 @@ impl VbmetaImage {
 
         let (public_key_bytes, hash_size, sig_size) = match (&priv_key_opt, effective_alg) {
             (Some(key), alg) => {
-                let pk = encode_avb_public_key(&key.to_public_key())?;
-                let h_len = if alg.is_sha512() { 64 } else { 32 };
-                let s_len = alg.key_bits() / 8;
+                let pk = key.public_blob()?;
+                let (h_len, s_len) = match alg {
+                    AvbAlgorithmType::MlDsa65 => (0, 3309),
+                    AvbAlgorithmType::MlDsa87 => (0, 4627),
+                    _ => (if alg.is_sha512() { 64 } else { 32 }, alg.key_bits() / 8),
+                };
                 (pk, h_len, s_len)
             }
             (None, _) => (Vec::new(), 0usize, 0usize),
@@ -966,25 +1025,7 @@ impl VbmetaImage {
 
         let mut auth_block = vec![0u8; auth_block_size];
         if let Some(key) = priv_key_opt {
-            let (digest, sig) = if effective_alg.is_sha512() {
-                let mut h = Sha512::new();
-                h.update(header);
-                h.update(&aux_block);
-                let d = h.finalize().to_vec();
-                let s = key
-                    .sign(Pkcs1v15Sign::new::<Sha512>(), &d)
-                    .map_err(|e| AmgError::Avb(format!("RSA-SHA512 sign failed: {e}")))?;
-                (d, s)
-            } else {
-                let mut h = Sha256::new();
-                h.update(header);
-                h.update(&aux_block);
-                let d = h.finalize().to_vec();
-                let s = key
-                    .sign(Pkcs1v15Sign::new::<Sha256>(), &d)
-                    .map_err(|e| AmgError::Avb(format!("RSA-SHA256 sign failed: {e}")))?;
-                (d, s)
-            };
+            let (digest, sig) = sign_blocks(effective_alg, &key, &header, &aux_block)?;
             auth_block[hash_offset..hash_offset + digest.len()].copy_from_slice(&digest);
             auth_block[signature_offset..signature_offset + sig.len()].copy_from_slice(&sig);
         }
@@ -1392,6 +1433,8 @@ pub fn extract_avb_footer_config(image_data: &[u8]) -> Result<Option<AvbFooterCo
     Ok(Some(AvbFooterConfig {
         partition_name: h.partition_name.clone(),
         partition_size: image_data.len() as u64,
+        required_libavb_version_major: vb.required_libavb_version_major,
+        required_libavb_version_minor: vb.required_libavb_version_minor,
         algorithm: vb.algorithm,
         hash_algorithm: h.hash_algorithm.clone(),
         salt_hex: hex::encode(&h.salt),
@@ -1448,8 +1491,8 @@ pub fn append_hash_footer(
         .to_string();
 
     let vbmeta = VbmetaImage {
-        required_libavb_version_major: 1,
-        required_libavb_version_minor: 0,
+        required_libavb_version_major: cfg.required_libavb_version_major,
+        required_libavb_version_minor: cfg.required_libavb_version_minor,
         algorithm: cfg.algorithm,
         rollback_index: cfg.rollback_index,
         flags: cfg.flags,
@@ -1466,8 +1509,25 @@ pub fn append_hash_footer(
 
     let vbmeta_bytes = vbmeta.build_and_sign(key_path)?;
     let vbmeta_offset = align4096(image_data.len());
-    let min_total = align4096(vbmeta_offset + vbmeta_bytes.len() + AVB_FOOTER_SIZE);
-    let total_size = (cfg.partition_size as usize).max(min_total);
+    let min_end = vbmeta_offset
+        .checked_add(vbmeta_bytes.len())
+        .and_then(|v| v.checked_add(AVB_FOOTER_SIZE))
+        .ok_or_else(|| AmgError::Avb("AVB image size calculation overflowed".to_string()))?;
+    let min_total = align4096(min_end) as u64;
+    if min_total > cfg.partition_size {
+        let excess = min_total - cfg.partition_size;
+        return Err(AmgError::Avb(format!(
+            "AVB image exceeds partition '{}' capacity: partition_size={} bytes, required={} bytes (payload={} bytes, vbmeta={} bytes, footer={} bytes), exceeds by {} bytes",
+            cfg.partition_name,
+            cfg.partition_size,
+            min_total,
+            image_data.len(),
+            vbmeta_bytes.len(),
+            AVB_FOOTER_SIZE,
+            excess
+        )));
+    }
+    let total_size = cfg.partition_size as usize;
 
     let footer = AvbFooter {
         version_major: 1,
@@ -1578,8 +1638,8 @@ pub fn update_vbmeta_hashes(
     Ok(signed)
 }
 
-/// Extract an AOSP `AvbRSAPublicKeyHeader` binary from raw bytes representing:
-/// - a PEM RSA private key (PKCS#8 or PKCS#1),
+/// Extract an AVB public key blob from raw bytes representing:
+/// - a PKCS#8 ML-DSA private key or a PEM RSA private key (PKCS#8 or PKCS#1),
 /// - a PEM RSA public key (SPKI or PKCS#1),
 /// - a standalone `vbmeta.img`,
 /// - a partition image with an `AvbFooter`, or
@@ -1587,6 +1647,9 @@ pub fn update_vbmeta_hashes(
 pub fn extract_public_key_from_bytes(data: &[u8]) -> Result<Vec<u8>> {
     if let Ok(text) = std::str::from_utf8(data) {
         if text.contains("-----BEGIN") {
+            if let Some((_, key)) = parse_mldsa_pem(text)? {
+                return key.public_blob();
+            }
             if let Ok(priv_key) = load_private_key_pem(text) {
                 return encode_avb_public_key(&priv_key.to_public_key());
             }
@@ -1624,7 +1687,11 @@ pub fn extract_public_key_from_bytes(data: &[u8]) -> Result<Vec<u8>> {
         return Ok(vb.public_key);
     }
 
-    if decode_avb_public_key(data).is_some() {
+    if [AvbAlgorithmType::MlDsa65, AvbAlgorithmType::MlDsa87]
+        .iter()
+        .any(|alg| mldsa_public_key(*alg, data).is_some())
+        || decode_avb_public_key(data).is_some()
+    {
         return Ok(data.to_vec());
     }
 
@@ -1633,7 +1700,7 @@ pub fn extract_public_key_from_bytes(data: &[u8]) -> Result<Vec<u8>> {
     ))
 }
 
-/// Load an AOSP `AvbRSAPublicKeyHeader` binary from `path`.
+/// Load an AVB public key blob from `path`.
 pub fn load_avb_public_key_from_path(path: &Path) -> Result<Vec<u8>> {
     let bytes = fs::read(path).map_err(|e| {
         AmgError::InvalidArgument(format!("failed to read key file {}: {e}", path.display()))
@@ -1678,6 +1745,7 @@ pub struct AvbVerifyReport {
     pub signing_key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_key_sha1: Option<String>,
+    /// True only for a verified signature. Unsigned (NONE) images return false.
     pub signature_ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_key_matched: Option<bool>,
@@ -1690,11 +1758,10 @@ pub struct AvbVerifyReport {
 ///
 /// - Checks RSA signature integrity against the embedded public key (and against `expected_key_path`
 ///   if supplied).
-/// - For footer-signed partition images, recomputes and verifies the `AvbHashDescriptor` digest
-///   against the payload bytes.
+/// - For footer-signed partition images, checks Hash and Hashtree descriptors.
 /// - For standalone `vbmeta.img`, verifies any partition images supplied in `partition_images`
 ///   (or auto-discovered in `image_path`'s parent directory when `follow_chain` is true) against
-///   both `Hash` and `ChainPartition` descriptors.
+///   `Hash`, `Hashtree`, and `ChainPartition` descriptors.
 pub fn verify_avb_image(
     image_path: &Path,
     expected_key_path: Option<&Path>,
@@ -1727,6 +1794,109 @@ pub fn verify_avb_image(
     }
 }
 
+fn check_vbmeta_integrity(vb: &VbmetaImage, errors: &mut Vec<String>) -> bool {
+    if vb.descriptors.iter().any(|d| {
+        matches!(
+            d,
+            AvbDescriptor::Unknown {
+                tag: AVB_DESCRIPTOR_TAG_HASHTREE,
+                ..
+            }
+        )
+    }) {
+        errors.push("malformed Hashtree descriptor".into());
+    }
+    if vb.algorithm != AvbAlgorithmType::None && vb.signature_valid != Some(true) {
+        errors.push("VBMeta signature verification failed".into());
+    }
+    vb.signature_valid == Some(true)
+}
+
+fn verify_hashtree(h: &AvbHashtreeDescriptor, data: &[u8]) -> Result<()> {
+    let block = h.data_block_size as usize;
+    if h.dm_verity_version != 1
+        || h.data_block_size != h.hash_block_size
+        || !block.is_power_of_two()
+        || block < 512
+        || h.image_size == 0
+        || !h.image_size.is_multiple_of(block as u64)
+        || h.image_size > data.len() as u64
+    {
+        return Err(AmgError::Avb(
+            "unsupported or invalid Hashtree geometry".into(),
+        ));
+    }
+    if h.root_digest.is_empty() {
+        return Err(AmgError::Avb("Hashtree root digest unavailable".into()));
+    }
+    let digest_len = compute_hash(&h.hash_algorithm, &[], &[])?.len();
+    let stride = digest_len.next_power_of_two();
+    let mut source = &data[..h.image_size as usize];
+    let mut tree = if h.tree_size == 0 {
+        &[][..]
+    } else {
+        if h.tree_offset < h.image_size
+            || h.tree_offset > data.len() as u64
+            || h.tree_size > data.len() as u64 - h.tree_offset
+        {
+            return Err(AmgError::Avb("invalid Hashtree range".into()));
+        }
+        &data[h.tree_offset as usize..][..h.tree_size as usize]
+    };
+
+    // AVB stores the root level first. Walk backwards, using each verified
+    // level as input to the next one without allocating a second tree.
+    while source.len() > block {
+        let count = source.len() / block;
+        let level_size = count.div_ceil(block / stride) * block;
+        let start = tree
+            .len()
+            .checked_sub(level_size)
+            .ok_or_else(|| AmgError::Avb("truncated or missing Hashtree".into()))?;
+        let (upper, level) = tree.split_at(start);
+        for (chunk, slot) in source.chunks_exact(block).zip(level.chunks_exact(stride)) {
+            let digest = compute_hash(&h.hash_algorithm, &h.salt, chunk)?;
+            if slot[..digest_len] != digest || slot[digest_len..].iter().any(|&b| b != 0) {
+                return Err(AmgError::Avb("Hashtree mismatch".into()));
+            }
+        }
+        if level[count * stride..].iter().any(|&b| b != 0) {
+            return Err(AmgError::Avb("Hashtree padding mismatch".into()));
+        }
+        source = level;
+        tree = upper;
+    }
+    if !tree.is_empty() || compute_hash(&h.hash_algorithm, &h.salt, source)? != h.root_digest {
+        return Err(AmgError::Avb(
+            "Hashtree size or root digest mismatch".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_hashtree(
+    h: &AvbHashtreeDescriptor,
+    data: &[u8],
+    errors: &mut Vec<String>,
+) -> AvbVerifyPartitionResult {
+    let result = verify_hashtree(h, data);
+    AvbVerifyPartitionResult {
+        partition_name: h.partition_name.clone(),
+        descriptor_type: "hashtree",
+        ok: result.is_ok(),
+        detail: match result {
+            Ok(()) => format!(
+                "{} Hashtree matched ({} bytes)",
+                h.hash_algorithm, h.image_size
+            ),
+            Err(e) => {
+                errors.push(format!("partition '{}': {e}", h.partition_name));
+                e.to_string()
+            }
+        },
+    }
+}
+
 fn verify_footer_image(
     image_path: &Path,
     data: &[u8],
@@ -1739,14 +1909,7 @@ fn verify_footer_image(
 
     let mut errors = Vec::new();
     let key_info = identify_signing_key(vb.algorithm, &vb.public_key);
-    let signature_ok = match vb.signature_valid {
-        Some(true) => true,
-        Some(false) => {
-            errors.push("embedded VBMeta RSA signature verification failed".to_string());
-            false
-        }
-        None => vb.algorithm == AvbAlgorithmType::None,
-    };
+    let signature_ok = check_vbmeta_integrity(&vb, &mut errors);
 
     let expected_key_matched = expected_pk.map(|exp| {
         let m = vb.public_key.as_slice() == exp;
@@ -1766,6 +1929,10 @@ fn verify_footer_image(
     } else {
         let payload = &data[..orig_len];
         for desc in &vb.descriptors {
+            if let AvbDescriptor::Hashtree(h) = desc {
+                partitions.push(check_hashtree(h, &data[..start], &mut errors));
+                continue;
+            }
             if let AvbDescriptor::Hash(h) = desc {
                 let mut ok = true;
                 let mut details = Vec::new();
@@ -1815,6 +1982,9 @@ fn verify_footer_image(
         }
     }
 
+    if partitions.is_empty() {
+        errors.push("no supported partition integrity descriptor in footer".into());
+    }
     let verified = errors.is_empty();
     Ok(AvbVerifyReport {
         target: image_path.display().to_string(),
@@ -1839,14 +2009,7 @@ fn verify_standalone_vbmeta(
 ) -> Result<AvbVerifyReport> {
     let mut errors = Vec::new();
     let key_info = identify_signing_key(vb.algorithm, &vb.public_key);
-    let signature_ok = match vb.signature_valid {
-        Some(true) => true,
-        Some(false) => {
-            errors.push("VBMeta RSA signature verification failed".to_string());
-            false
-        }
-        None => vb.algorithm == AvbAlgorithmType::None,
-    };
+    let signature_ok = check_vbmeta_integrity(&vb, &mut errors);
 
     let expected_key_matched = expected_pk.map(|exp| {
         let m = vb.public_key.as_slice() == exp;
@@ -1877,6 +2040,11 @@ fn verify_standalone_vbmeta(
 
     for desc in &vb.descriptors {
         match desc {
+            AvbDescriptor::Hashtree(h) => {
+                if let Some(path) = resolve_part_path(&h.partition_name) {
+                    partitions.push(check_hashtree(h, &fs::read(path)?, &mut errors));
+                }
+            }
             AvbDescriptor::Hash(h) => {
                 let Some(part_path) = resolve_part_path(&h.partition_name) else {
                     continue;
@@ -1971,7 +2139,7 @@ fn verify_standalone_vbmeta(
                         }
                         if cvb.signature_valid == Some(false) {
                             ok = false;
-                            details.push("chained partition RSA signature invalid".to_string());
+                            details.push("chained partition signature invalid".to_string());
                         }
                         if ok {
                             details.push(format!(
@@ -2060,40 +2228,130 @@ fn load_private_key_pem(pem: &str) -> Result<RsaPrivateKey> {
         .map_err(|e| AmgError::Avb(format!("failed to parse RSA PEM private key: {e}")))
 }
 
+enum SigningKey {
+    Rsa(Box<RsaPrivateKey>),
+    MlDsa65(ml_dsa::SigningKey<ml_dsa::MlDsa65>),
+    MlDsa87(ml_dsa::SigningKey<ml_dsa::MlDsa87>),
+}
+
+impl SigningKey {
+    fn public_blob(&self) -> Result<Vec<u8>> {
+        use ml_dsa::Keypair;
+        let public = match self {
+            Self::Rsa(k) => return encode_avb_public_key(&k.to_public_key()),
+            Self::MlDsa65(k) => k.verifying_key().encode().to_vec(),
+            Self::MlDsa87(k) => k.verifying_key().encode().to_vec(),
+        };
+        let mut blob = (public.len() as u32).to_be_bytes().to_vec();
+        blob.extend_from_slice(&public);
+        Ok(blob)
+    }
+}
+
+// AOSP uses PKCS#8 with both the seed and expanded key. Also accept the
+// seed-only form used by other RFC 9881 implementations.
+fn parse_mldsa_pem(pem: &str) -> Result<Option<(AvbAlgorithmType, SigningKey)>> {
+    use rsa::pkcs8::{
+        der::{
+            asn1::{OctetStringRef, SequenceOf},
+            Decode,
+        },
+        PrivateKeyInfo, SecretDocument,
+    };
+    let Ok(("PRIVATE KEY", doc)) = SecretDocument::from_pem(pem) else {
+        return Ok(None);
+    };
+    let Ok(info) = doc.decode_msg::<PrivateKeyInfo>() else {
+        return Ok(None);
+    };
+    let alg = match info.algorithm.oid.to_string().as_str() {
+        "2.16.840.1.101.3.4.3.18" => AvbAlgorithmType::MlDsa65,
+        "2.16.840.1.101.3.4.3.19" => AvbAlgorithmType::MlDsa87,
+        _ => return Ok(None),
+    };
+    let invalid = || AmgError::Avb(format!("invalid {} PKCS#8 key", alg.as_str()));
+    if info.algorithm.parameters.is_some() {
+        return Err(invalid());
+    }
+    let (seed, expanded) = match info.private_key {
+        [0x80, 32, seed @ ..] => (seed, None),
+        bytes => {
+            let pair = SequenceOf::<OctetStringRef, 2>::from_der(bytes).map_err(|_| invalid())?;
+            (
+                pair.get(0).ok_or_else(invalid)?.as_bytes(),
+                Some(pair.get(1).ok_or_else(invalid)?.as_bytes()),
+            )
+        }
+    };
+    let seed = ml_dsa::Seed::try_from(seed).map_err(|_| invalid())?;
+    fn from_seed<P: ml_dsa::MlDsaParams>(
+        seed: &ml_dsa::Seed,
+        expanded: Option<&[u8]>,
+    ) -> Result<ml_dsa::SigningKey<P>> {
+        let key = ml_dsa::SigningKey::<P>::from_seed(seed);
+        // Only for checking the redundant OpenSSL expanded encoding.
+        #[allow(deprecated)]
+        if expanded.is_some_and(|bytes| key.expanded_key().to_expanded().as_slice() != bytes) {
+            return Err(AmgError::Avb(
+                "ML-DSA seed and expanded key disagree".into(),
+            ));
+        }
+        Ok(key)
+    }
+    let key = match alg {
+        AvbAlgorithmType::MlDsa65 => SigningKey::MlDsa65(from_seed(&seed, expanded)?),
+        AvbAlgorithmType::MlDsa87 => SigningKey::MlDsa87(from_seed(&seed, expanded)?),
+        _ => unreachable!(),
+    };
+    Ok(Some((alg, key)))
+}
+
 fn resolve_signing_key(
     requested_alg: AvbAlgorithmType,
     key_path: Option<&Path>,
-) -> Result<(AvbAlgorithmType, Option<RsaPrivateKey>)> {
-    if let Some(path) = key_path {
-        let pem = fs::read_to_string(path).map_err(|e| {
+) -> Result<(AvbAlgorithmType, Option<SigningKey>)> {
+    use std::borrow::Cow;
+    use AvbAlgorithmType::*;
+    let pem = if let Some(path) = key_path {
+        Cow::Owned(fs::read_to_string(path).map_err(|e| {
             AmgError::InvalidArgument(format!("failed to read PEM key {}: {e}", path.display()))
-        })?;
-        let key = load_private_key_pem(&pem)?;
-        let bits = key.size() * 8;
-        let base_alg = if requested_alg == AvbAlgorithmType::None {
-            AvbAlgorithmType::Sha256Rsa2048
-        } else {
-            requested_alg
-        };
-        let effective = base_alg.with_key_bits(bits)?;
-        return Ok((effective, Some(key)));
+        })?)
+    } else {
+        Cow::Borrowed(match requested_alg {
+            None => return Ok((requested_alg, Option::None)),
+            MlDsa65 => DEFAULT_TESTKEY_MLDSA65_PEM,
+            MlDsa87 => DEFAULT_TESTKEY_MLDSA87_PEM,
+            Sha256Rsa2048 | Sha512Rsa2048 => DEFAULT_TESTKEY_RSA2048_PEM,
+            Sha256Rsa4096 | Sha512Rsa4096 => DEFAULT_TESTKEY_RSA4096_PEM,
+            Sha256Rsa8192 | Sha512Rsa8192 => DEFAULT_TESTKEY_RSA8192_PEM,
+        })
+    };
+    if let Some((alg, key)) = parse_mldsa_pem(&pem)? {
+        if requested_alg != None && requested_alg != alg {
+            return Err(AmgError::Avb(format!(
+                "{} key cannot sign {}",
+                alg.as_str(),
+                requested_alg.as_str()
+            )));
+        }
+        return Ok((alg, Some(key)));
     }
-
-    match requested_alg {
-        AvbAlgorithmType::None => Ok((AvbAlgorithmType::None, None)),
-        AvbAlgorithmType::Sha256Rsa2048 | AvbAlgorithmType::Sha512Rsa2048 => {
-            let key = load_private_key_pem(DEFAULT_TESTKEY_RSA2048_PEM)?;
-            Ok((requested_alg, Some(key)))
-        }
-        AvbAlgorithmType::Sha256Rsa4096 | AvbAlgorithmType::Sha512Rsa4096 => {
-            let key = load_private_key_pem(DEFAULT_TESTKEY_RSA4096_PEM)?;
-            Ok((requested_alg, Some(key)))
-        }
-        AvbAlgorithmType::Sha256Rsa8192 | AvbAlgorithmType::Sha512Rsa8192 => {
-            let key = load_private_key_pem(DEFAULT_TESTKEY_RSA8192_PEM)?;
-            Ok((requested_alg, Some(key)))
-        }
+    if requested_alg.mldsa_key_size().is_some() {
+        return Err(AmgError::Avb(format!(
+            "expected {} private key",
+            requested_alg.as_str()
+        )));
     }
+    let key = load_private_key_pem(&pem)?;
+    let base = if requested_alg == None {
+        Sha256Rsa2048
+    } else {
+        requested_alg
+    };
+    Ok((
+        base.with_key_bits(key.size() * 8)?,
+        Some(SigningKey::Rsa(Box::new(key))),
+    ))
 }
 
 /// Encode an `RsaPublicKey` into AOSP `AvbRSAPublicKeyHeader` binary format.
@@ -2143,12 +2401,31 @@ fn decode_avb_public_key(pk_bytes: &[u8]) -> Option<RsaPublicKey> {
     }
     let key_bits = read_u32_be(pk_bytes, 0) as usize;
     let key_bytes = key_bits / 8;
-    if key_bytes == 0 || pk_bytes.len() < 8 + key_bytes {
+    // RSA AVB blobs contain the modulus and RR, both exactly key_bytes long.
+    // Do not reinterpret a truncated ML-DSA length header as an RSA bit count.
+    if !matches!(key_bits, 2048 | 4096 | 8192) || pk_bytes.len() != 8 + 2 * key_bytes {
         return None;
     }
     let n = BigUint::from_bytes_be(&pk_bytes[8..8 + key_bytes]);
     let e = BigUint::from(65537u32);
     RsaPublicKey::new_with_max_size(n, e, 8192).ok()
+}
+
+// AvbMLDSAPublicKeyHeader holds a big-endian byte count, not RSA modulus bits.
+fn mldsa_public_key(alg: AvbAlgorithmType, blob: &[u8]) -> Option<&[u8]> {
+    let size = alg.mldsa_key_size()?;
+    (blob.len() == size + 4 && read_u32_be(blob, 0) as usize == size).then(|| &blob[4..])
+}
+
+fn verify_mldsa<P: ml_dsa::MlDsaParams>(key: &[u8], sig: &[u8], parts: &[&[u8]]) -> bool {
+    use ml_dsa::{signature::MultipartVerifier, KeyInit, Signature, VerifyingKey};
+    let Ok(key) = VerifyingKey::<P>::new_from_slice(key) else {
+        return false;
+    };
+    let Ok(signature) = Signature::<P>::try_from(sig) else {
+        return false;
+    };
+    key.multipart_verify(parts, &signature).is_ok()
 }
 
 fn verify_vbmeta_signature(
@@ -2161,6 +2438,24 @@ fn verify_vbmeta_signature(
 ) -> Option<bool> {
     if algorithm == AvbAlgorithmType::None {
         return None;
+    }
+    if algorithm.mldsa_key_size().is_some() {
+        let Some(key) = mldsa_public_key(algorithm, public_key_bytes) else {
+            return Some(false);
+        };
+        let parts = [header, aux_block];
+        return Some(
+            expected_hash.is_empty()
+                && match algorithm {
+                    AvbAlgorithmType::MlDsa65 => {
+                        verify_mldsa::<ml_dsa::MlDsa65>(key, signature, &parts)
+                    }
+                    AvbAlgorithmType::MlDsa87 => {
+                        verify_mldsa::<ml_dsa::MlDsa87>(key, signature, &parts)
+                    }
+                    _ => unreachable!(),
+                },
+        );
     }
     let pub_key = decode_avb_public_key(public_key_bytes)?;
     let (computed_hash, scheme_ok) = if algorithm.is_sha512() {
@@ -2185,6 +2480,112 @@ fn verify_vbmeta_signature(
     Some(computed_hash == expected_hash && scheme_ok)
 }
 
+fn sign_blocks(
+    algorithm: AvbAlgorithmType,
+    key: &SigningKey,
+    header: &[u8],
+    auxiliary: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    use ml_dsa::signature::MultipartSigner;
+    let parts = [header, auxiliary];
+    let key = match key {
+        SigningKey::MlDsa65(k) => return Ok((vec![], k.multipart_sign(&parts).encode().to_vec())),
+        SigningKey::MlDsa87(k) => return Ok((vec![], k.multipart_sign(&parts).encode().to_vec())),
+        SigningKey::Rsa(k) => k,
+    };
+    let (hash, scheme) = if algorithm.is_sha512() {
+        (
+            Sha512::new()
+                .chain_update(header)
+                .chain_update(auxiliary)
+                .finalize()
+                .to_vec(),
+            Pkcs1v15Sign::new::<Sha512>(),
+        )
+    } else {
+        (
+            Sha256::new()
+                .chain_update(header)
+                .chain_update(auxiliary)
+                .finalize()
+                .to_vec(),
+            Pkcs1v15Sign::new::<Sha256>(),
+        )
+    };
+    let sig = key
+        .sign(scheme, &hash)
+        .map_err(|e| AmgError::Avb(format!("VBMeta signing failed: {e}")))?;
+    Ok((hash, sig))
+}
+
+/// Update only the target Hash descriptor and authentication fields. Re-encoding
+/// the whole auxiliary block could normalize unrelated descriptors and padding.
+pub(crate) fn update_linked_hash(
+    bytes: &mut [u8],
+    index: usize,
+    payload: &[u8],
+    key_path: Option<&Path>,
+    key_option: &str,
+) -> Result<()> {
+    let vb = VbmetaImage::parse(bytes)?;
+    let Some(AvbDescriptor::Hash(h)) = vb.descriptors.get(index) else {
+        return Err(AmgError::Avb("expected linked hash descriptor".into()));
+    };
+    let digest = compute_hash(&h.hash_algorithm, &h.salt, payload)?;
+    if h.image_size == payload.len() as u64 && h.digest == digest {
+        return Ok(());
+    }
+    if h.digest.len() != digest.len() {
+        return Err(AmgError::Avb("unsupported linked digest length".into()));
+    }
+    // parse() has validated all block ranges and the descriptor list.
+    let aux = AVB_VBMETA_HEADER_SIZE + read_u64_be(bytes, 12) as usize;
+    let end = aux + read_u64_be(bytes, 20) as usize;
+    let mut pos = aux + read_u64_be(bytes, 96) as usize;
+    for _ in 0..index {
+        pos += 16 + read_u64_be(bytes, pos + 8) as usize;
+    }
+    let start = pos + 132 + read_u32_be(bytes, pos + 56) as usize + h.salt.len();
+    write_u64_be(bytes, pos + 16, payload.len() as u64);
+    bytes[start..start + digest.len()].copy_from_slice(&digest);
+    if vb.algorithm == AvbAlgorithmType::None {
+        return Ok(());
+    }
+    let missing = || {
+        AmgError::Avb(format!(
+            "updating {} requires {key_option} matching the original {} public key",
+            h.partition_name,
+            vb.algorithm.as_str()
+        ))
+    };
+    if key_path.is_none() && vb.algorithm.mldsa_key_size().is_none() {
+        return Err(missing());
+    }
+    let (alg, key) = resolve_signing_key(vb.algorithm, key_path)?;
+    let key = key.ok_or_else(missing)?;
+    if alg != vb.algorithm || key.public_blob()? != vb.public_key {
+        return Err(missing());
+    }
+    let (hash, sig) = sign_blocks(
+        vb.algorithm,
+        &key,
+        &bytes[..AVB_VBMETA_HEADER_SIZE],
+        &bytes[aux..end],
+    )?;
+    for (offset, value) in [(32, hash), (48, sig)] {
+        let start = AVB_VBMETA_HEADER_SIZE + read_u64_be(bytes, offset) as usize;
+        if read_u64_be(bytes, offset + 8) != value.len() as u64 {
+            return Err(AmgError::Avb("invalid authentication field size".into()));
+        }
+        bytes[start..start + value.len()].copy_from_slice(&value);
+    }
+    let checked = VbmetaImage::parse(bytes)?;
+    if checked.signature_valid != Some(true) || checked.public_key != vb.public_key {
+        return Err(AmgError::Avb("linked signature verification failed".into()));
+    }
+    Ok(())
+}
+
 fn parse_descriptors(data: &[u8]) -> Result<Vec<AvbDescriptor>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -2200,7 +2601,7 @@ fn parse_descriptors(data: &[u8]) -> Result<Vec<AvbDescriptor>> {
         let total = 16usize
             .checked_add(num_bytes_following)
             .ok_or_else(|| AmgError::Avb("descriptor length overflow".into()))?;
-        if pos + total > data.len() {
+        if total > data.len() - pos {
             return Err(AmgError::Avb(format!(
                 "truncated AVB descriptor (tag={tag}, len={total}) at offset {pos}"
             )));
@@ -2265,6 +2666,13 @@ fn parse_property_descriptor(raw: &[u8]) -> AvbDescriptor {
     }
     let key_len = read_u64_be(raw, 16) as usize;
     let val_len = read_u64_be(raw, 24) as usize;
+    // Malformed lengths must not overflow while probing an adjacent vbmeta.
+    if key_len.saturating_add(val_len).saturating_add(34) > raw.len() {
+        return AvbDescriptor::Unknown {
+            tag: AVB_DESCRIPTOR_TAG_PROPERTY,
+            raw: raw.to_vec(),
+        };
+    }
     let key = raw
         .get(32..32 + key_len)
         .map(|b| String::from_utf8_lossy(b).into_owned())
@@ -2441,7 +2849,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vbmeta_sign_and_verify_rsa2048_and_rsa4096() {
+    fn vbmeta_sign_and_verify_builtin_keys() {
         let salt = vec![0xAA, 0xBB, 0xCC, 0xDD];
         let payload = b"FAKE_BOOT_IMAGE_BYTES";
         let digest = compute_hash("sha256", &salt, payload).unwrap();
@@ -2451,6 +2859,8 @@ mod tests {
             AvbAlgorithmType::Sha256Rsa4096,
             AvbAlgorithmType::Sha512Rsa2048,
             AvbAlgorithmType::Sha512Rsa4096,
+            AvbAlgorithmType::MlDsa65,
+            AvbAlgorithmType::MlDsa87,
         ] {
             let vb = VbmetaImage {
                 required_libavb_version_major: 1,
@@ -2480,9 +2890,54 @@ mod tests {
             let parsed = VbmetaImage::parse(&bytes).unwrap();
             assert_eq!(parsed.algorithm, alg);
             assert_eq!(parsed.rollback_index, 42);
-            assert_eq!(parsed.signature_valid, Some(true), "signature invalid for {alg:?}");
+            assert_eq!(
+                parsed.signature_valid,
+                Some(true),
+                "signature invalid for {alg:?}"
+            );
             assert_eq!(parsed.descriptors.len(), 1);
+            if alg.mldsa_key_size().is_some() {
+                let mut updated = bytes;
+                update_linked_hash(&mut updated, 0, b"edited payload", None, "--key").unwrap();
+                let checked = VbmetaImage::parse(&updated).unwrap();
+                assert_eq!(checked.signature_valid, Some(true));
+                assert_eq!(checked.public_key, parsed.public_key);
+                assert_ne!(checked.signature, parsed.signature);
+            }
         }
+    }
+
+    #[test]
+    fn aosp_mldsa_fingerprints_match_avbtool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("test.pem");
+        for (alg, pem, sha1, name) in [
+            (
+                AvbAlgorithmType::MlDsa65,
+                DEFAULT_TESTKEY_MLDSA65_PEM,
+                "8c9fdad9320bcf548d6367c20fdc71c14dd5b227",
+                "AOSP testkey_mldsa65",
+            ),
+            (
+                AvbAlgorithmType::MlDsa87,
+                DEFAULT_TESTKEY_MLDSA87_PEM,
+                "a30172810d75ae08679102fcd36905003db8d5e8",
+                "AOSP testkey_mldsa87",
+            ),
+        ] {
+            let pk = extract_public_key_from_bytes(pem.as_bytes()).unwrap();
+            let info = identify_signing_key(alg, &pk);
+            assert_eq!(info.sha1.as_deref(), Some(sha1));
+            assert!(info.is_known && info.is_builtin && info.label.contains(name));
+            assert!(describe_signing_key_match(alg, Some(sha1), None).unwrap().1);
+            fs::write(&path, pem).unwrap();
+            assert!(
+                describe_signing_key_match(alg, Some(sha1), Some(&path))
+                    .unwrap()
+                    .1
+            );
+        }
+        assert!(resolve_signing_key(AvbAlgorithmType::MlDsa65, Some(&path)).is_err());
     }
 
     #[test]
@@ -2490,8 +2945,14 @@ mod tests {
         let raw_img = vec![0x42u8; 8192];
         // Intentionally non-alphabetical order (os_version before fingerprint) to verify exact order preservation.
         let props = vec![
-            ("com.android.build.boot.os_version".to_string(), "14".to_string()),
-            ("com.android.build.boot.fingerprint".to_string(), "vendor/device:14".to_string()),
+            (
+                "com.android.build.boot.os_version".to_string(),
+                "14".to_string(),
+            ),
+            (
+                "com.android.build.boot.fingerprint".to_string(),
+                "vendor/device:14".to_string(),
+            ),
             (
                 "com.android.build.boot.security_patch".to_string(),
                 "2024-06-05".to_string(),
@@ -2501,6 +2962,8 @@ mod tests {
         let cfg = AvbFooterConfig {
             partition_name: "boot".to_string(),
             partition_size: 65536,
+            required_libavb_version_major: 1,
+            required_libavb_version_minor: 0,
             algorithm: AvbAlgorithmType::Sha256Rsa2048,
             hash_algorithm: "sha256".to_string(),
             salt_hex: "0102030405060708".to_string(),
@@ -2620,6 +3083,46 @@ mod tests {
     }
 
     #[test]
+    fn kodiak_public_keys_are_known_and_distinct() {
+        let root = include_bytes!("../../assets/avb/kodiak-vbmeta.avbpubkey");
+        let system = include_bytes!("../../assets/avb/kodiak-vbmeta_system.avbpubkey");
+        assert_ne!(root, system);
+        for (key, usage) in [(root, "vbmeta / boot"), (system, "vbmeta_system")] {
+            let info = identify_signing_key(AvbAlgorithmType::MlDsa65, key);
+            assert!(info.is_known && !info.is_builtin);
+            assert!(info.label.contains("kodiak") && info.label.contains(usage));
+            assert_eq!(extract_public_key_from_bytes(key).unwrap(), key.as_slice());
+            assert!(!identify_signing_key(AvbAlgorithmType::MlDsa87, key).is_known);
+            assert!(extract_public_key_from_bytes(&key[..1955]).is_err());
+        }
+    }
+
+    #[test]
+    fn mldsa_verifies_header_and_auxiliary_block() {
+        use ml_dsa::{Keypair, Signer, SigningKey};
+        fn check<P: ml_dsa::MlDsaParams>(alg: AvbAlgorithmType) {
+            let sk = SigningKey::<P>::from_seed(&[42; 32].into());
+            let public = sk.verifying_key().encode();
+            let mut key = (public.len() as u32).to_be_bytes().to_vec();
+            key.extend_from_slice(&public);
+            let signature = sk.sign(b"headeraux").encode();
+            let valid = |key: &[u8], sig: &[u8], aux: &[u8]| {
+                verify_vbmeta_signature(alg, b"header", aux, &[], sig, key)
+            };
+            assert_eq!(valid(&key, &signature, b"aux"), Some(true));
+            assert_eq!(valid(&key, &signature, b"bad"), Some(false));
+            assert_eq!(valid(&key, &signature[1..], b"aux"), Some(false));
+            key[3] ^= 1;
+            assert_eq!(valid(&key, &signature, b"aux"), Some(false));
+            assert!(resolve_signing_key(alg, None).is_ok());
+            assert!(alg.with_key_bits(4096).is_err());
+            assert_eq!(AvbAlgorithmType::from_u32(alg.to_u32()).unwrap(), alg);
+        }
+        check::<ml_dsa::MlDsa65>(AvbAlgorithmType::MlDsa65);
+        check::<ml_dsa::MlDsa87>(AvbAlgorithmType::MlDsa87);
+    }
+
+    #[test]
     fn signing_key_identification_and_mismatch_detection() {
         // Embedded known_keys.json must load cleanly with all entries having valid SHA-1.
         let db = known_keys_db();
@@ -2644,6 +3147,8 @@ mod tests {
         let cfg_vendor = AvbFooterConfig {
             partition_name: "boot".to_string(),
             partition_size: 65536,
+            required_libavb_version_major: 1,
+            required_libavb_version_minor: 0,
             algorithm: AvbAlgorithmType::Sha256Rsa4096,
             hash_algorithm: "sha256".to_string(),
             salt_hex: "0102".to_string(),
@@ -2811,6 +3316,106 @@ mod tests {
     }
 
     #[test]
+    fn avb_verify_hashtree_footer_and_standalone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("system.img");
+        let standalone = tmp.path().join("vbmeta.img");
+        let salt = [0x12, 0x34];
+        let hash = |bytes: &[u8]| compute_hash("sha256", &salt, bytes).unwrap();
+
+        // 129 blocks require two leaf blocks and one top-level block.
+        let mut data = vec![0u8; 129 * 4096];
+        let size = data.len() as u64;
+        let mut leaves = hash(&data[..4096]).repeat(129);
+        leaves.resize(8192, 0);
+        let mut top = hash(&leaves[..4096]);
+        top.extend(hash(&leaves[4096..]));
+        top.resize(4096, 0);
+        data.extend(&top);
+        data.extend(&leaves);
+
+        let mut h = AvbHashtreeDescriptor {
+            dm_verity_version: 1,
+            image_size: size,
+            tree_offset: size,
+            tree_size: 12288,
+            data_block_size: 4096,
+            hash_block_size: 4096,
+            fec_num_roots: 0,
+            fec_offset: 0,
+            fec_size: 0,
+            hash_algorithm: "sha256".into(),
+            partition_name: "system".into(),
+            salt: salt.to_vec(),
+            root_digest: hash(&top),
+            flags: 0,
+        };
+        let vb = VbmetaImage {
+            required_libavb_version_major: 1,
+            required_libavb_version_minor: 0,
+            algorithm: AvbAlgorithmType::None,
+            rollback_index: 0,
+            flags: 0,
+            rollback_index_location: 0,
+            release_string: "amg test".into(),
+            descriptors: vec![AvbDescriptor::Hashtree(h.clone())],
+            public_key: vec![],
+            public_key_metadata: vec![],
+            hash: vec![],
+            signature: vec![],
+            signature_valid: None,
+            original_size: 0,
+        }
+        .build_and_sign(None)
+        .unwrap();
+        let footer = AvbFooter {
+            version_major: 1,
+            version_minor: 0,
+            original_image_size: size,
+            vbmeta_offset: data.len() as u64,
+            vbmeta_size: vb.len() as u64,
+        };
+        fs::write(&standalone, &vb).unwrap();
+        data.extend(vb);
+        data.extend(footer.to_bytes());
+
+        let check = |bytes: &[u8], expected| {
+            fs::write(&image, bytes).unwrap();
+            for report in [
+                verify_avb_image(&image, None, &[], false).unwrap(),
+                verify_avb_image(
+                    &standalone,
+                    None,
+                    &[("system".into(), image.clone())],
+                    false,
+                )
+                .unwrap(),
+            ] {
+                assert!(!report.signature_ok);
+                assert_eq!(report.verified, expected, "{report:?}");
+                assert_eq!(report.partitions[0].descriptor_type, "hashtree");
+                assert_eq!(report.partitions[0].ok, expected);
+            }
+        };
+        check(&data, true);
+        for offset in [4096, size as usize, size as usize + 8192] {
+            data[offset] ^= 1;
+            check(&data, false);
+            data[offset] ^= 1;
+        }
+        h.root_digest[0] ^= 1;
+        assert!(verify_hashtree(&h, &data).is_err());
+        h.root_digest[0] ^= 1;
+        h.tree_size = u64::MAX;
+        assert!(verify_hashtree(&h, &data).is_err());
+        h.tree_size = 0;
+        assert!(verify_hashtree(&h, &data).is_err());
+        h.image_size = 4096;
+        h.root_digest = hash(&data[..4096]);
+        verify_hashtree(&h, &data).unwrap();
+    }
+
+    #[test]
     fn avb_verify_extract_pubkey_and_erase_footer() {
         let tmp = tempfile::tempdir().unwrap();
 
@@ -2819,6 +3424,8 @@ mod tests {
         let boot_cfg = AvbFooterConfig {
             partition_name: "boot".to_string(),
             partition_size: 65536,
+            required_libavb_version_major: 1,
+            required_libavb_version_minor: 0,
             algorithm: AvbAlgorithmType::Sha256Rsa2048,
             hash_algorithm: "sha256".to_string(),
             salt_hex: "01020304".to_string(),
@@ -2944,6 +3551,8 @@ mod tests {
             let cfg = AvbFooterConfig {
                 partition_name: "boot".to_string(),
                 partition_size: 65536,
+                required_libavb_version_major: 1,
+                required_libavb_version_minor: 0,
                 algorithm: alg,
                 hash_algorithm: "sha256".to_string(),
                 salt_hex: "01020304".to_string(),
@@ -2972,6 +3581,121 @@ mod tests {
                 info.signing_key.contains("AOSP testkey_rsa8192"),
                 "unexpected signing_key: {}",
                 info.signing_key
+            );
+        }
+    }
+
+    /// Regression test for #191:
+    /// `extract_avb_footer_config` and `append_hash_footer` must faithfully preserve
+    /// `required_libavb_version_major/minor` (e.g. 1.4 on Pixel 11 boot/init_boot,
+    /// or 1.0 on ML-DSA-65 images that specify 1.0) without forcing or downgrading it.
+    #[test]
+    fn issue_191_footer_preserves_required_libavb_version() {
+        let payload = vec![0x55u8; 4096];
+        for (alg, major, minor) in [
+            (AvbAlgorithmType::MlDsa65, 1u32, 4u32),
+            (AvbAlgorithmType::MlDsa65, 1u32, 0u32),
+            (AvbAlgorithmType::Sha256Rsa2048, 1u32, 4u32),
+        ] {
+            let cfg = AvbFooterConfig {
+                partition_name: "boot".to_string(),
+                partition_size: 65536,
+                required_libavb_version_major: major,
+                required_libavb_version_minor: minor,
+                algorithm: alg,
+                hash_algorithm: "sha256".to_string(),
+                salt_hex: "01020304".to_string(),
+                rollback_index: 0,
+                rollback_index_location: 0,
+                flags: 0,
+                hash_flags: 0,
+                release_string: Some("avbtool 1.3.0".to_string()),
+                props: Vec::new(),
+                raw_extra_descriptors_hex: Vec::new(),
+                original: None,
+            };
+            let orig = append_hash_footer(&payload, &cfg, None).unwrap();
+            let extracted = extract_avb_footer_config(&orig).unwrap().unwrap();
+            assert_eq!(extracted.required_libavb_version_major, major);
+            assert_eq!(extracted.required_libavb_version_minor, minor);
+
+            // Roundtrip through JSON (amg.json) and repack.
+            let json = serde_json::to_string(&extracted).unwrap();
+            let reloaded: AvbFooterConfig = serde_json::from_str(&json).unwrap();
+            let repacked = append_hash_footer(&payload, &reloaded, None).unwrap();
+
+            let footer = AvbFooter::parse_from_image(&repacked).unwrap().unwrap();
+            let start = footer.vbmeta_offset as usize;
+            let end = start + footer.vbmeta_size as usize;
+            let vb = VbmetaImage::parse(&repacked[start..end]).unwrap();
+            assert_eq!(vb.required_libavb_version_major, major);
+            assert_eq!(vb.required_libavb_version_minor, minor);
+            assert_eq!(vb.algorithm, alg);
+            assert_eq!(vb.signature_valid, Some(true));
+        }
+
+        // Legacy amg.json without required_libavb_version_* fields must default to 1.0.
+        let legacy_json = r#"{
+            "partition_name": "boot",
+            "partition_size": 65536,
+            "algorithm": "SHA256_RSA2048",
+            "hash_algorithm": "sha256",
+            "salt_hex": "0102",
+            "rollback_index": 0,
+            "flags": 0
+        }"#;
+        let legacy: AvbFooterConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.required_libavb_version_major, 1);
+        assert_eq!(legacy.required_libavb_version_minor, 0);
+    }
+
+    #[test]
+    fn avb_footer_rejects_partition_capacity_overflow() {
+        let partition_size = 131_072u64;
+        for (alg, fit_payload_len, overflow_payload_len) in [
+            (AvbAlgorithmType::None, 126_976usize, 131_072usize),
+            (AvbAlgorithmType::Sha256Rsa2048, 126_976usize, 131_072usize),
+            (AvbAlgorithmType::Sha256Rsa4096, 126_976usize, 131_072usize),
+            (AvbAlgorithmType::MlDsa65, 122_880usize, 126_976usize),
+            (AvbAlgorithmType::MlDsa87, 122_880usize, 126_976usize),
+        ] {
+            let cfg = AvbFooterConfig {
+                partition_name: "boot".to_string(),
+                partition_size,
+                required_libavb_version_major: 1,
+                required_libavb_version_minor: 4,
+                algorithm: alg,
+                hash_algorithm: "sha256".to_string(),
+                salt_hex: "01020304".to_string(),
+                rollback_index: 0,
+                rollback_index_location: 0,
+                flags: 0,
+                hash_flags: 0,
+                release_string: Some("avbtool 1.3.0".to_string()),
+                props: Vec::new(),
+                raw_extra_descriptors_hex: Vec::new(),
+                original: None,
+            };
+
+            let fit_payload = vec![0x11u8; fit_payload_len];
+            let signed = append_hash_footer(&fit_payload, &cfg, None).unwrap();
+            assert_eq!(signed.len(), partition_size as usize, "alg={alg:?}");
+
+            let overflow_payload = vec![0x22u8; overflow_payload_len];
+            let err = append_hash_footer(&overflow_payload, &cfg, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("partition_size=131072 bytes"),
+                "alg={alg:?}, err={err}"
+            );
+            assert!(
+                err.contains("required=135168 bytes"),
+                "alg={alg:?}, err={err}"
+            );
+            assert!(
+                err.contains("exceeds by 4096 bytes"),
+                "alg={alg:?}, err={err}"
             );
         }
     }

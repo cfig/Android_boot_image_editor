@@ -65,6 +65,8 @@ pub struct DtboManifest {
     pub entries: Vec<DtboEntryManifest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avb: Option<AvbFooterConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_vbmeta: Option<crate::format::avb::LinkedVbmeta>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -251,6 +253,7 @@ impl DtboImage {
             original_total_size: self.total_size,
             entries: entry_manifests,
             avb: None,
+            linked_vbmeta: None,
         })
     }
 
@@ -406,6 +409,7 @@ mod tests {
                 },
             ],
             avb: None,
+            linked_vbmeta: None,
         };
 
         let dtbo_bytes = DtboImage::pack_from(&src_dir, &seed).unwrap();
@@ -460,6 +464,7 @@ mod tests {
                 original_size: dtb0.len() as u32,
             }],
             avb: None,
+            linked_vbmeta: None,
         };
         let orig_dtbo = DtboImage::pack_from(&src_dir, &seed).unwrap();
 

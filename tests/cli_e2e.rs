@@ -126,6 +126,26 @@ fn e2e_help_timezone_localization() {
 }
 
 #[test]
+fn e2e_developer_commands_only_in_full_help() {
+    for tz in ["UTC", "Asia/Shanghai"] {
+        for flag in ["-h", "--help", "help", "--help-all"] {
+            let output = Command::new(amg_bin())
+                .arg(flag)
+                .env("TZ", tz)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{tz} {flag}: {output:?}");
+            let help = String::from_utf8(output.stdout).unwrap();
+            assert!(help.contains("inspect"));
+            for command in ["pull", "flash", "avb"] {
+                let listed = help.lines().any(|line| line.split_whitespace().next() == Some(command));
+                assert_eq!(listed, flag == "--help-all", "{tz} {flag}: {help}");
+            }
+        }
+    }
+}
+
+#[test]
 fn e2e_completions_generation() {
     for shell in ["bash", "zsh", "fish", "powershell"] {
         let out = Command::new(amg_bin())
@@ -157,17 +177,21 @@ fn e2e_boot_unpack_edit_pack_and_vbmeta_workflow() {
         kernel: b"FAKE_GKI_KERNEL".to_vec(),
         ramdisk: make_sample_ramdisk(CompressionFormat::Lz4Legacy),
         second: Vec::new(),
+        extra_dt: Vec::new(),
         recovery_dtbo: Vec::new(),
         dtb: Vec::new(),
         boot_signature: Vec::new(),
         gki_signature: Vec::new(),
         id_includes_recovery_dtbo: false,
+        id_includes_extra_dt: false,
         original_size: 0,
     };
     let raw_boot = boot.to_bytes().unwrap();
     let avb_cfg = AvbFooterConfig {
         partition_name: "boot".to_string(),
         partition_size: 65536,
+        required_libavb_version_major: 1,
+        required_libavb_version_minor: 0,
         algorithm: AvbAlgorithmType::Sha256Rsa2048,
         hash_algorithm: "sha256".to_string(),
         salt_hex: "01020304".to_string(),
@@ -442,6 +466,8 @@ fn e2e_vbmeta_edit_and_avb_verify_helpers() {
     let boot_cfg = AvbFooterConfig {
         partition_name: "boot".to_string(),
         partition_size: 65536,
+        required_libavb_version_major: 1,
+        required_libavb_version_minor: 0,
         algorithm: AvbAlgorithmType::Sha256Rsa2048,
         hash_algorithm: "sha256".to_string(),
         salt_hex: "aabbccdd".to_string(),
@@ -617,11 +643,13 @@ fn e2e_issue_178_unpack_guards_non_empty_dir_and_logs_deletion() {
         kernel: b"FAKE_KERNEL".to_vec(),
         ramdisk: make_sample_ramdisk(CompressionFormat::Gzip),
         second: Vec::new(),
+        extra_dt: Vec::new(),
         recovery_dtbo: Vec::new(),
         dtb: Vec::new(),
         boot_signature: Vec::new(),
         gki_signature: Vec::new(),
         id_includes_recovery_dtbo: false,
+        id_includes_extra_dt: false,
         original_size: 0,
     };
     let boot_path = tmp.path().join("boot.img");
@@ -763,11 +791,13 @@ fn e2e_issue_183_auto_vb1_for_android_7_boot_and_recovery() {
             kernel: b"FAKE_KERNEL_ISSUE_183".to_vec(),
             ramdisk: make_sample_ramdisk(CompressionFormat::Gzip),
             second: Vec::new(),
+            extra_dt: Vec::new(),
             recovery_dtbo: Vec::new(),
             dtb: Vec::new(),
             boot_signature: Vec::new(),
             gki_signature: Vec::new(),
             id_includes_recovery_dtbo: false,
+            id_includes_extra_dt: false,
             original_size: 0,
         };
         img.to_bytes().unwrap()
@@ -869,3 +899,134 @@ fn e2e_issue_183_auto_vb1_for_android_7_boot_and_recovery() {
     }
 }
 
+
+#[test]
+fn frp_inspect_cli() {
+    use sha2::{Digest, Sha256};
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("renamed.bin");
+    let mut data = vec![0; 65536];
+    data[32..40].copy_from_slice(&[0x19, 0x90, 0x18, 0x73, 0, 0, 0, 6]);
+    data[40..46].copy_from_slice(b"hidden");
+    let digest = Sha256::digest(&data);
+    data[..32].copy_from_slice(&digest);
+    fs::write(&path, data).unwrap();
+    for json in [false, true] {
+        let mut cmd = Command::new(amg_bin());
+        cmd.arg("inspect").arg(&path);
+        if json {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains("hidden"));
+        if json {
+            let info: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(info["digest_valid"], true);
+            assert_eq!(info["data_size"], 6);
+            assert_eq!(info["endian"], "big");
+            assert_eq!(info["secret_magic_present"], false);
+            assert!(info.get("segments").is_none());
+            assert!(info.get("source_name").is_none());
+            let out = tmp.path().join("frp_out");
+            let unpack = Command::new(amg_bin())
+                .arg("unpack").arg(&path).arg("-o").arg(&out).output().unwrap();
+            assert!(unpack.status.success(), "{unpack:?}");
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(out.join("amg.json")).unwrap()).unwrap();
+            assert_eq!(manifest["source_name"], "renamed");
+            assert_eq!(manifest["segments"][2]["value"], info["data_size"]);
+            assert_eq!(manifest["digest_valid"], info["digest_valid"]);
+            assert_eq!(fs::read(out.join("frp_data.bin")).unwrap(), b"hidden");
+            assert!(!out.join("frp.bin").exists());
+            let pack = Command::new(amg_bin()).arg("pack").arg(&out).output().unwrap();
+            assert!(pack.status.success(), "{pack:?}");
+            assert_eq!(
+                fs::read(out.join("renamed.repacked.img")).unwrap(),
+                fs::read(&path).unwrap()
+            );
+        } else {
+            assert!(text.contains("SHA-256 Digest:     valid"));
+            assert!(text.contains("FRP Data Size:      6 bytes"));
+            assert!(text.contains("Secret Magic:       absent"));
+            assert!(text.contains("OEM Unlock Allowed: false"));
+        }
+    }
+}
+
+#[test]
+fn e2e_pack_rejects_avb_partition_overflow_without_output_file() {
+    let tmp = TempDir::new().unwrap();
+    let boot = BootImage {
+        header_version: 4,
+        page_size: 4096,
+        os_version: None,
+        os_patch_level: None,
+        cmdline: String::new(),
+        name: String::new(),
+        kernel_addr: 0,
+        ramdisk_addr: 0,
+        second_addr: 0,
+        tags_addr: 0,
+        dtb_addr: 0,
+        kernel: vec![0xAAu8; 4096],
+        ramdisk: Vec::new(),
+        second: Vec::new(),
+        extra_dt: Vec::new(),
+        recovery_dtbo: Vec::new(),
+        dtb: Vec::new(),
+        boot_signature: Vec::new(),
+        gki_signature: Vec::new(),
+        id_includes_recovery_dtbo: false,
+        id_includes_extra_dt: false,
+        original_size: 0,
+    };
+    let raw_boot = boot.to_bytes().unwrap();
+    let avb_cfg = AvbFooterConfig {
+        partition_name: "boot".to_string(),
+        partition_size: 131_072,
+        required_libavb_version_major: 1,
+        required_libavb_version_minor: 4,
+        algorithm: AvbAlgorithmType::MlDsa65,
+        hash_algorithm: "sha256".to_string(),
+        salt_hex: "01020304".to_string(),
+        rollback_index: 0,
+        rollback_index_location: 0,
+        flags: 0,
+        hash_flags: 0,
+        release_string: Some("avbtool 1.3.0".to_string()),
+        props: Vec::new(),
+        raw_extra_descriptors_hex: Vec::new(),
+        original: None,
+    };
+    let signed_boot = append_hash_footer(&raw_boot, &avb_cfg, None).unwrap();
+    let boot_path = tmp.path().join("boot.img");
+    fs::write(&boot_path, &signed_boot).unwrap();
+
+    let work_dir = tmp.path().join("unpacked");
+    let unpack = Command::new(amg_bin())
+        .args(["unpack", boot_path.to_str().unwrap(), "-o", work_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(unpack.status.success(), "{unpack:?}");
+
+    // Enlarge kernel so raw boot payload becomes 4096 (header) + 122880 (kernel) = 126976 bytes,
+    // leaving only 4096 bytes for a 5760-byte ML-DSA-65 VBMeta + 64-byte Footer.
+    fs::write(work_dir.join("kernel"), vec![0xBBu8; 122_880]).unwrap();
+
+    let out_img = tmp.path().join("boot_overflow.img");
+    let pack = Command::new(amg_bin())
+        .args(["pack", work_dir.to_str().unwrap(), "-o", out_img.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!pack.status.success(), "pack unexpectedly succeeded");
+    let stderr = String::from_utf8_lossy(&pack.stderr);
+    assert!(stderr.contains("131072"), "stderr: {stderr}");
+    assert!(stderr.contains("135168"), "stderr: {stderr}");
+    assert!(stderr.contains("4096"), "stderr: {stderr}");
+    assert!(
+        !out_img.exists(),
+        "overflow pack must not leave behind an output image"
+    );
+}

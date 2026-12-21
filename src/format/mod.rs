@@ -8,6 +8,7 @@ pub mod dtbo;
 pub mod ext4;
 pub mod kernel;
 pub mod legacy_ota;
+pub mod frp;
 pub mod misc;
 pub mod payload;
 pub mod sparse;
@@ -84,7 +85,7 @@ pub fn detect_image_kind_with_path(data: &[u8], path: Option<&Path>) -> Option<I
         let header_version = u32::from_le_bytes(data[40..44].try_into().unwrap());
         let kernel_size = u32::from_le_bytes(data[8..12].try_into().unwrap());
         let ramdisk_size = u32::from_le_bytes(data[12..16].try_into().unwrap());
-        if header_version >= 3 && kernel_size == 0 && ramdisk_size > 0 {
+        if matches!(header_version, 3 | 4) && kernel_size == 0 && ramdisk_size > 0 {
             Some(ImageKind::InitBoot)
         } else {
             Some(ImageKind::Boot)
@@ -150,6 +151,7 @@ pub enum AmgManifest {
     Vbmeta(VbmetaManifest),
     Ramdisk(RawRamdiskManifest),
     Misc(MiscManifest),
+    Frp(frp::FrpManifest),
     Sparse(SparseManifest),
     Dtbo(DtboManifest),
     Dtb(DtbManifest),
@@ -167,6 +169,7 @@ impl AmgManifest {
             Self::Vbmeta(m) => &m.source_name,
             Self::Ramdisk(m) => &m.source_name,
             Self::Misc(m) => &m.source_name,
+            Self::Frp(m) => &m.source_name,
             Self::Sparse(m) => &m.source_name,
             Self::Dtbo(m) => &m.source_name,
             Self::Dtb(m) => &m.source_name,
@@ -178,6 +181,18 @@ impl AmgManifest {
     pub fn save(&self, dir: &Path) -> Result<()> {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| AmgError::InvalidImage(format!("failed to serialize amg.json: {e}")))?;
+        #[cfg(unix)]
+        if matches!(self, Self::Frp(_)) {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join(Self::FILENAME))?
+                .write_all(json.as_bytes())?;
+            return Ok(());
+        }
         fs::write(dir.join(Self::FILENAME), json)?;
         Ok(())
     }

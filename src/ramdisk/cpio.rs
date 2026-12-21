@@ -69,6 +69,10 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Serializable per-entry metadata stored in `amg.json` so permissions, ownership,
 /// symlinks, device nodes, and original archive layout survive unpack -> edit -> repack
 /// without root privileges.
@@ -96,6 +100,10 @@ pub struct CpioEntryMeta {
     pub rdevminor: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_target: Option<String>,
+    /// True when the symlink could not be materialized on disk (e.g. Windows without Developer Mode)
+    /// and must be reconstructed from `link_target` during `pack`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub symlink_virtual: bool,
     /// Hex-encoded original payload for an earlier duplicate `S_IFREG` entry whose
     /// file on disk was overwritten by a later entry at the same path with different bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -507,6 +515,7 @@ pub fn extract_entries_with_raw(
     for (idx, entry) in entries.iter().enumerate() {
         let target = out_dir.join(&entry.path);
         let mut link_target = None;
+        let mut symlink_virtual = false;
         let mut shadowed_data_hex = None;
 
         match entry.file_type() {
@@ -540,7 +549,8 @@ pub fn extract_entries_with_raw(
                 if target.symlink_metadata().is_ok() {
                     let _ = fs::remove_file(&target);
                 }
-                create_symlink(&link_str, &target)?;
+                let created = create_symlink(&link_str, &target)?;
+                symlink_virtual = !created;
                 link_target = Some(link_str);
             }
             S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK => {
@@ -570,6 +580,7 @@ pub fn extract_entries_with_raw(
             rdevmajor: entry.rdevmajor,
             rdevminor: entry.rdevminor,
             link_target,
+            symlink_virtual,
             shadowed_data_hex,
         });
     }
@@ -687,7 +698,31 @@ pub fn collect_entries_with_breaks(
         }
 
         let Some(disk_item) = disk_map.get(&meta.path) else {
-            // Deleted on disk by user.
+            // Preserve virtual symlinks that could not be materialized on Windows without Developer Mode.
+            if meta.file_type() == S_IFLNK && meta.symlink_virtual {
+                if let Some(ref target_str) = meta.link_target {
+                    let ino = meta.ino.unwrap_or_else(|| {
+                        let v = next_ino;
+                        next_ino = next_ino.saturating_add(1);
+                        v
+                    });
+                    result.push(CpioEntry {
+                        path: meta.wire_path().to_string(),
+                        ino,
+                        mode: meta.mode,
+                        uid: meta.uid,
+                        gid: meta.gid,
+                        nlink: meta.nlink.unwrap_or(1),
+                        mtime: meta.mtime,
+                        devmajor: meta.devmajor,
+                        devminor: meta.devminor,
+                        rdevmajor: meta.rdevmajor,
+                        rdevminor: meta.rdevminor,
+                        data: target_str.as_bytes().to_vec(),
+                    });
+                }
+            }
+            // Otherwise deleted on disk by user.
             continue;
         };
 
@@ -725,11 +760,12 @@ pub fn collect_entries_with_breaks(
         }
 
         match (disk_item, meta.file_type()) {
-            (DiskItem::File { data, .. }, S_IFREG) => {
+            (DiskItem::File { data, perm }, S_IFREG) => {
+                let mode = reconcile_existing_mode(meta.mode, *perm, false);
                 result.push(CpioEntry {
                     path: meta.wire_path().to_string(),
                     ino,
-                    mode: meta.mode,
+                    mode,
                     uid: meta.uid,
                     gid: meta.gid,
                     nlink: meta.nlink.unwrap_or(1),
@@ -741,14 +777,15 @@ pub fn collect_entries_with_breaks(
                     data: data.clone(),
                 });
             }
-            (DiskItem::Dir { .. }, S_IFDIR) => {
+            (DiskItem::Dir { perm }, S_IFDIR) => {
                 let nlink = meta
                     .nlink
                     .unwrap_or_else(|| 2 + subdir_counts.get(&meta.path).copied().unwrap_or(0));
+                let mode = reconcile_existing_mode(meta.mode, *perm, true);
                 result.push(CpioEntry {
                     path: meta.wire_path().to_string(),
                     ino,
-                    mode: meta.mode,
+                    mode,
                     uid: meta.uid,
                     gid: meta.gid,
                     nlink,
@@ -945,6 +982,22 @@ fn walk_dir_items(
 }
 
 #[cfg(unix)]
+fn reconcile_existing_mode(orig_mode: u32, disk_perm: u32, is_dir: bool) -> u32 {
+    let min_owner = if is_dir { 0o700 } else { 0o600 };
+    let expected_unpacked = (orig_mode & 0o777) | min_owner;
+    if disk_perm == expected_unpacked {
+        orig_mode
+    } else {
+        (orig_mode & S_IFMT) | (disk_perm & 0o7777)
+    }
+}
+
+#[cfg(not(unix))]
+fn reconcile_existing_mode(orig_mode: u32, _disk_perm: u32, _is_dir: bool) -> u32 {
+    orig_mode
+}
+
+#[cfg(unix)]
 fn apply_best_effort_permissions(path: &Path, cpio_mode: u32, is_dir: bool) {
     use std::os::unix::fs::PermissionsExt;
     // Keep owner read/write (and execute for dirs) so the user can always edit unpacked files.
@@ -957,23 +1010,26 @@ fn apply_best_effort_permissions(path: &Path, cpio_mode: u32, is_dir: bool) {
 fn apply_best_effort_permissions(_path: &Path, _cpio_mode: u32, _is_dir: bool) {}
 
 #[cfg(unix)]
-fn create_symlink(original: &str, link: &Path) -> Result<()> {
+fn create_symlink(original: &str, link: &Path) -> Result<bool> {
     std::os::unix::fs::symlink(original, link)?;
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(windows)]
-fn create_symlink(original: &str, link: &Path) -> Result<()> {
+fn create_symlink(original: &str, link: &Path) -> Result<bool> {
     // On Windows without Developer Mode, symlink creation may fail with privilege error.
-    // Ignore privilege errors gracefully since the symlink target is preserved in metadata.
-    let _ = std::os::windows::fs::symlink_file(original, link);
-    Ok(())
+    // Return Ok(false) so the caller marks `symlink_virtual = true` and preserves the
+    // symlink from `amg.json` metadata during `pack` instead of silently dropping it.
+    match std::os::windows::fs::symlink_file(original, link) {
+        Ok(()) => Ok(true),
+        Err(_) => Ok(false),
+    }
 }
 
 #[cfg(unix)]
 fn default_file_perm(meta: &fs::Metadata) -> u32 {
     use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o777
+    meta.permissions().mode() & 0o7777
 }
 
 #[cfg(not(unix))]
@@ -984,7 +1040,7 @@ fn default_file_perm(_meta: &fs::Metadata) -> u32 {
 #[cfg(unix)]
 fn default_dir_perm(meta: &fs::Metadata) -> u32 {
     use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o777
+    meta.permissions().mode() & 0o7777
 }
 
 #[cfg(not(unix))]
@@ -1343,5 +1399,92 @@ mod tests {
         let ident_metas = extract_entries(&ident_entries, ident_tmp.path()).unwrap();
         assert!(ident_metas[1].shadowed_data_hex.is_none());
         assert!(ident_metas[2].shadowed_data_hex.is_none());
+    }
+
+    #[test]
+    fn cpio_virtual_symlink_fallback_prevents_windows_data_loss() {
+        let tmp = tempfile::tempdir().unwrap();
+        let metas = vec![CpioEntryMeta {
+            path: "sbin/su".to_string(),
+            raw_path: None,
+            ino: Some(42),
+            mode: S_IFLNK | 0o777,
+            uid: 0,
+            gid: 0,
+            nlink: Some(1),
+            mtime: 0,
+            devmajor: 0,
+            devminor: 0,
+            rdevmajor: 0,
+            rdevminor: 0,
+            link_target: Some("/system/bin/su".to_string()),
+            symlink_virtual: true,
+            shadowed_data_hex: None,
+        }];
+        // Even though `sbin/su` does not exist on disk (e.g. Windows without Developer Mode),
+        // pack must still emit the symlink from `link_target`.
+        let (entries, _) = collect_entries_with_breaks(tmp.path(), &metas, &[]).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "sbin/su");
+        assert_eq!(entries[0].mode, S_IFLNK | 0o777);
+        assert_eq!(entries[0].data, b"/system/bin/su");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cpio_unix_chmod_and_special_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let orig_entries = vec![
+            CpioEntry {
+                path: "su".to_string(),
+                ino: 10,
+                mode: S_IFREG | 0o4755,
+                uid: 0,
+                gid: 0,
+                nlink: 1,
+                mtime: 0,
+                devmajor: 0,
+                devminor: 0,
+                rdevmajor: 0,
+                rdevminor: 0,
+                data: b"su_bin".to_vec(),
+            },
+            CpioEntry {
+                path: "init.rc".to_string(),
+                ino: 11,
+                mode: S_IFREG | 0o644,
+                uid: 0,
+                gid: 0,
+                nlink: 1,
+                mtime: 0,
+                devmajor: 0,
+                devminor: 0,
+                rdevmajor: 0,
+                rdevminor: 0,
+                data: b"on boot\n".to_vec(),
+            },
+        ];
+
+        let tmp = tempfile::tempdir().unwrap();
+        let metas = extract_entries(&orig_entries, tmp.path()).unwrap();
+
+        // Chmod existing `init.rc` from 0644 -> 0755, leave `su` (04755) untouched.
+        fs::set_permissions(tmp.path().join("init.rc"), fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        // Add a brand-new executable file.
+        let new_file = tmp.path().join("new_tool");
+        fs::write(&new_file, b"tool").unwrap();
+        fs::set_permissions(&new_file, fs::Permissions::from_mode(0o750)).unwrap();
+
+        let (rebuilt, _) = collect_entries_with_breaks(tmp.path(), &metas, &[]).unwrap();
+        let su = rebuilt.iter().find(|e| e.path == "su").unwrap();
+        let init_rc = rebuilt.iter().find(|e| e.path == "init.rc").unwrap();
+        let tool = rebuilt.iter().find(|e| e.path == "new_tool").unwrap();
+
+        assert_eq!(su.mode, S_IFREG | 0o4755);
+        assert_eq!(init_rc.mode, S_IFREG | 0o755);
+        assert_eq!(tool.mode, S_IFREG | 0o750);
     }
 }

@@ -50,6 +50,9 @@ pub struct BootImage {
     pub kernel: Vec<u8>,
     pub ramdisk: Vec<u8>,
     pub second: Vec<u8>,
+    /// Legacy Qualcomm/Exynos `dt_size` (`QCDT`/`DTBH`/raw DT table) stored at header offset 0x28
+    /// in pre-Android-9 `boot v0` images (before offset 0x28 became `header_version`).
+    pub extra_dt: Vec<u8>,
     pub recovery_dtbo: Vec<u8>,
     pub dtb: Vec<u8>,
     pub boot_signature: Vec<u8>,
@@ -60,9 +63,28 @@ pub struct BootImage {
     /// Whether a v0 boot header's SHA-1 `id` field includes the 4th (`recovery_dtbo`, 0)
     /// section as emitted by AOSP `mkbootimg.py` (Android 9+).
     pub id_includes_recovery_dtbo: bool,
+    /// Whether a legacy `dt_size` boot v0 header's SHA-1 `id` field includes `extra_dt`
+    /// as emitted by CAF/Qualcomm `mkbootimg --dt`.
+    pub id_includes_extra_dt: bool,
 
     /// Original total file size on disk (includes any trailing AVB footer/padding).
     pub original_size: u64,
+}
+
+/// Filename used to store an extracted legacy `dt_size` (`QCDT`/`DTBH`/raw) device-tree blob.
+pub const EXTRA_DT_FILENAME: &str = "extra_dt.bin";
+
+/// Identify the vendor magic of a legacy `dt_size` blob (`QCDT`, `DTBH`, `FDT`, or `raw`).
+pub fn detect_extra_dt_kind(data: &[u8]) -> &'static str {
+    if data.starts_with(b"QCDT") {
+        "QCDT"
+    } else if data.starts_with(b"DTBH") {
+        "DTBH"
+    } else if data.len() >= 4 && data[0..4] == FDT_MAGIC {
+        "FDT"
+    } else {
+        "raw"
+    }
 }
 
 fn is_false(v: &bool) -> bool {
@@ -99,6 +121,8 @@ pub struct BootManifest {
     pub has_kernel: bool,
     #[serde(default)]
     pub has_second: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_extra_dt: bool,
     #[serde(default)]
     pub has_recovery_dtbo: bool,
     #[serde(default)]
@@ -109,6 +133,8 @@ pub struct BootManifest {
     pub has_gki_signature: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub id_includes_recovery_dtbo: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub id_includes_extra_dt: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ramdisk: Option<RamdiskManifest>,
@@ -117,6 +143,8 @@ pub struct BootManifest {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avb: Option<AvbFooterConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_vbmeta: Option<crate::format::avb::LinkedVbmeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vb1: Option<crate::format::vb1::Vb1Config>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,6 +179,10 @@ pub struct BootInspectInfo {
     pub ramdisk_compression: Option<CompressionFormat>,
     #[serde(skip_serializing_if = "is_zero")]
     pub second_size: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub extra_dt_size: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_dt_kind: Option<&'static str>,
     #[serde(skip_serializing_if = "is_zero")]
     pub recovery_dtbo_size: usize,
     #[serde(skip_serializing_if = "is_zero")]
@@ -326,15 +358,20 @@ impl BootImage {
 
         let header_version = read_u32_le(data, 40);
         match header_version {
-            0..=2 => Self::parse_v0_to_v2(data, header_version),
+            0..=2 => Self::parse_v0_to_v2(data, header_version, 0),
             3 | 4 => Self::parse_v3_to_v4(data, header_version),
+            dt_size if dt_size > 8 => Self::parse_v0_to_v2(data, 0, dt_size as usize).map_err(|_| {
+                AmgError::InvalidImage(format!(
+                    "unsupported boot image header version: {dt_size}"
+                ))
+            }),
             other => Err(AmgError::InvalidImage(format!(
                 "unsupported boot image header version: {other}"
             ))),
         }
     }
 
-    fn parse_v0_to_v2(data: &[u8], header_version: u32) -> Result<Self> {
+    fn parse_v0_to_v2(data: &[u8], header_version: u32, extra_dt_size: usize) -> Result<Self> {
         let min_hdr = match header_version {
             0 => BOOT_V0_HEADER_SIZE,
             1 => BOOT_V1_HEADER_SIZE,
@@ -397,14 +434,31 @@ impl BootImage {
         let kernel = slice_section(data, &mut offset, kernel_size, ps, "kernel")?;
         let ramdisk = slice_section(data, &mut offset, ramdisk_size, ps, "ramdisk")?;
         let second = slice_section(data, &mut offset, second_size, ps, "second")?;
+        let extra_dt = slice_section(data, &mut offset, extra_dt_size, ps, "extra_dt")?;
         let recovery_dtbo =
             slice_section(data, &mut offset, recovery_dtbo_size, ps, "recovery_dtbo")?;
         let dtb = slice_section(data, &mut offset, dtb_size, ps, "dtb")?;
 
+        // CAF/Qualcomm `mkbootimg --dt` hashes `extra_dt` + `dt_size` as the 4th SHA-1 section.
+        let id_includes_extra_dt = if !extra_dt.is_empty() {
+            let mut h = Sha1::new();
+            h.update(&kernel);
+            h.update((kernel.len() as u32).to_le_bytes());
+            h.update(&ramdisk);
+            h.update((ramdisk.len() as u32).to_le_bytes());
+            h.update(&second);
+            h.update((second.len() as u32).to_le_bytes());
+            h.update(&extra_dt);
+            h.update((extra_dt.len() as u32).to_le_bytes());
+            h.finalize().as_slice() == &data[576..596]
+        } else {
+            false
+        };
+
         // AOSP `mkbootimg.py` (Android 9+) hashes the 4th (`recovery_dtbo`, 0) section into
         // the boot header `id` even for header_version == 0, whereas older `mkbootimg` hashed
         // only 3 sections (kernel, ramdisk, second). Detect which formula was used.
-        let id_includes_recovery_dtbo = if header_version == 0 {
+        let id_includes_recovery_dtbo = if header_version == 0 && extra_dt.is_empty() {
             let mut h = Sha1::new();
             h.update(&kernel);
             h.update((kernel.len() as u32).to_le_bytes());
@@ -433,11 +487,13 @@ impl BootImage {
             kernel,
             ramdisk,
             second,
+            extra_dt,
             recovery_dtbo,
             dtb,
             boot_signature: Vec::new(),
             gki_signature: Vec::new(),
             id_includes_recovery_dtbo,
+            id_includes_extra_dt,
             original_size: data.len() as u64,
         })
     }
@@ -491,11 +547,13 @@ impl BootImage {
             kernel,
             ramdisk,
             second: Vec::new(),
+            extra_dt: Vec::new(),
             recovery_dtbo: Vec::new(),
             dtb: Vec::new(),
             boot_signature,
             gki_signature,
             id_includes_recovery_dtbo: false,
+            id_includes_extra_dt: false,
             original_size: data.len() as u64,
         })
     }
@@ -541,6 +599,9 @@ impl BootImage {
             ramdisk_compression: (!self.ramdisk.is_empty())
                 .then(|| CompressionFormat::detect(&self.ramdisk)),
             second_size: self.second.len(),
+            extra_dt_size: self.extra_dt.len(),
+            extra_dt_kind: (!self.extra_dt.is_empty())
+                .then(|| detect_extra_dt_kind(&self.extra_dt)),
             recovery_dtbo_size: self.recovery_dtbo.len(),
             dtb_size: self.dtb.len(),
             boot_signature_size: self.boot_signature.len(),
@@ -568,6 +629,9 @@ impl BootImage {
         total += align(self.ramdisk.len());
         if self.header_version <= 2 {
             total += align(self.second.len());
+            if self.header_version == 0 {
+                total += align(self.extra_dt.len());
+            }
             if self.header_version >= 1 {
                 total += align(self.recovery_dtbo.len());
             }
@@ -633,7 +697,10 @@ impl BootImage {
         hasher.update((self.ramdisk.len() as u32).to_le_bytes());
         hasher.update(&self.second);
         hasher.update((self.second.len() as u32).to_le_bytes());
-        if self.header_version >= 1 || self.id_includes_recovery_dtbo {
+        if self.header_version == 0 && !self.extra_dt.is_empty() && self.id_includes_extra_dt {
+            hasher.update(&self.extra_dt);
+            hasher.update((self.extra_dt.len() as u32).to_le_bytes());
+        } else if self.header_version >= 1 || self.id_includes_recovery_dtbo {
             hasher.update(&self.recovery_dtbo);
             hasher.update((self.recovery_dtbo.len() as u32).to_le_bytes());
         }
@@ -662,7 +729,14 @@ impl BootImage {
         write_u32_le(&mut hdr, 28, self.second_addr);
         write_u32_le(&mut hdr, 32, self.tags_addr);
         write_u32_le(&mut hdr, 36, self.page_size);
-        write_u32_le(&mut hdr, 40, self.header_version);
+        let offset40 = if self.header_version == 0 && !self.extra_dt.is_empty() {
+            u32::try_from(self.extra_dt.len()).map_err(|_| {
+                AmgError::InvalidArgument("extra_dt exceeds u32 size".to_string())
+            })?
+        } else {
+            self.header_version
+        };
+        write_u32_le(&mut hdr, 40, offset40);
         write_u32_le(&mut hdr, 44, os_version_raw);
         hdr[48..48 + name_bytes.len()].copy_from_slice(name_bytes);
 
@@ -688,6 +762,9 @@ impl BootImage {
         append_aligned(&mut out, &self.kernel, ps);
         append_aligned(&mut out, &self.ramdisk, ps);
         append_aligned(&mut out, &self.second, ps);
+        if self.header_version == 0 && !self.extra_dt.is_empty() {
+            append_aligned(&mut out, &self.extra_dt, ps);
+        }
         if self.header_version >= 1 {
             append_aligned(&mut out, &self.recovery_dtbo, ps);
         }
@@ -765,6 +842,9 @@ impl BootImage {
         if !self.second.is_empty() {
             fs::write(out_dir.join("second"), &self.second)?;
         }
+        if !self.extra_dt.is_empty() {
+            fs::write(out_dir.join(EXTRA_DT_FILENAME), &self.extra_dt)?;
+        }
         if !self.recovery_dtbo.is_empty() {
             fs::write(out_dir.join("recovery_dtbo"), &self.recovery_dtbo)?;
         }
@@ -823,14 +903,17 @@ impl BootImage {
             dtb_addr: (self.header_version == 2).then_some(self.dtb_addr),
             has_kernel: !self.kernel.is_empty(),
             has_second: !self.second.is_empty(),
+            has_extra_dt: !self.extra_dt.is_empty(),
             has_recovery_dtbo: !self.recovery_dtbo.is_empty(),
             has_dtb: !self.dtb.is_empty(),
             has_boot_signature: !self.boot_signature.is_empty(),
             has_gki_signature: !self.gki_signature.is_empty(),
             id_includes_recovery_dtbo: self.id_includes_recovery_dtbo,
+            id_includes_extra_dt: self.id_includes_extra_dt,
             ramdisk: ramdisk_manifest,
             dtb_entries,
             avb: None,
+            linked_vbmeta: None,
             vb1: None,
             samsung_trailer: None,
             htc_wrapper: None,
@@ -855,6 +938,7 @@ impl BootImage {
             None => Vec::new(),
         };
         let second = read_opt(manifest.has_second, "second")?;
+        let extra_dt = read_opt(manifest.has_extra_dt, EXTRA_DT_FILENAME)?;
         let recovery_dtbo = read_opt(manifest.has_recovery_dtbo, "recovery_dtbo")?;
         let dtb = if !manifest.dtb_entries.is_empty() {
             pack_dtb_blob(dir, &manifest.dtb_entries)?
@@ -879,11 +963,13 @@ impl BootImage {
             kernel,
             ramdisk,
             second,
+            extra_dt,
             recovery_dtbo,
             dtb,
             boot_signature,
             gki_signature,
             id_includes_recovery_dtbo: manifest.id_includes_recovery_dtbo,
+            id_includes_extra_dt: manifest.id_includes_extra_dt,
             original_size: manifest.original_size,
         })
     }
@@ -1260,6 +1346,8 @@ mod tests {
                 boot_signature: Vec::new(),
                 gki_signature: Vec::new(),
                 id_includes_recovery_dtbo: false,
+                id_includes_extra_dt: false,
+                extra_dt: Vec::new(),
                 original_size: 0,
             },
             // v1
@@ -1283,6 +1371,8 @@ mod tests {
                 boot_signature: Vec::new(),
                 gki_signature: Vec::new(),
                 id_includes_recovery_dtbo: false,
+                id_includes_extra_dt: false,
+                extra_dt: Vec::new(),
                 original_size: 0,
             },
             // v2 (with dtb and long cmdline spanning extra_cmdline)
@@ -1306,6 +1396,8 @@ mod tests {
                 boot_signature: Vec::new(),
                 gki_signature: Vec::new(),
                 id_includes_recovery_dtbo: false,
+                id_includes_extra_dt: false,
+                extra_dt: Vec::new(),
                 original_size: 0,
             },
             // v3
@@ -1329,6 +1421,8 @@ mod tests {
                 boot_signature: Vec::new(),
                 gki_signature: Vec::new(),
                 id_includes_recovery_dtbo: false,
+                id_includes_extra_dt: false,
+                extra_dt: Vec::new(),
                 original_size: 0,
             },
             // v4 boot.img with boot_signature
@@ -1352,6 +1446,8 @@ mod tests {
                 boot_signature: b"AVB0_FAKE_GKI_SIG".to_vec(),
                 gki_signature: Vec::new(),
                 id_includes_recovery_dtbo: false,
+                id_includes_extra_dt: false,
+                extra_dt: Vec::new(),
                 original_size: 0,
             },
             // v4 init_boot.img (kernel_size == 0)
@@ -1375,6 +1471,8 @@ mod tests {
                 boot_signature: Vec::new(),
                 gki_signature: Vec::new(),
                 id_includes_recovery_dtbo: false,
+                id_includes_extra_dt: false,
+                extra_dt: Vec::new(),
                 original_size: 0,
             },
         ];
@@ -1486,12 +1584,16 @@ mod tests {
             boot_signature: Vec::new(),
             gki_signature: gki_16k.clone(),
             id_includes_recovery_dtbo: false,
+            id_includes_extra_dt: false,
+            extra_dt: Vec::new(),
             original_size: 0,
         };
         let raw_with_gki = orig.to_bytes().unwrap();
         let outer_cfg = AvbFooterConfig {
             partition_name: "boot".to_string(),
             partition_size: 131072,
+            required_libavb_version_major: 1,
+            required_libavb_version_minor: 0,
             algorithm: AvbAlgorithmType::Sha256Rsa2048,
             hash_algorithm: "sha256".to_string(),
             salt_hex: "11223344".to_string(),
@@ -1559,6 +1661,8 @@ mod tests {
             boot_signature: Vec::new(),
             gki_signature: Vec::new(),
             id_includes_recovery_dtbo: false,
+            id_includes_extra_dt: false,
+            extra_dt: Vec::new(),
             original_size: 0,
         };
         let raw_unsigned = base_boot.to_bytes().unwrap();
@@ -1650,6 +1754,8 @@ mod tests {
             boot_signature: Vec::new(),
             gki_signature: Vec::new(),
             id_includes_recovery_dtbo: false,
+            id_includes_extra_dt: false,
+            extra_dt: Vec::new(),
             original_size: 0,
         };
 
@@ -1662,6 +1768,8 @@ mod tests {
         let outer_cfg = AvbFooterConfig {
             partition_name: "boot".to_string(),
             partition_size: 131072,
+            required_libavb_version_major: 1,
+            required_libavb_version_minor: 0,
             algorithm: AvbAlgorithmType::Sha256Rsa2048,
             hash_algorithm: "sha256".to_string(),
             salt_hex: "deadbeef".to_string(),
@@ -1696,5 +1804,67 @@ mod tests {
 
         // Full image (inner RSA-4096 GKI block + outer RSA-2048 AVB footer) must be 0-byte diff!
         assert_eq!(repacked_full, orig_full);
+    }
+
+    /// Regression test for https://github.com/cfig/Android_boot_image_editor/issues/126
+    /// Legacy Android 5/6/7 Qualcomm QCDT / Exynos DTBH boot v0 images store `dt_size` (> 8)
+    /// at header offset 0x28 (before Android 9 repurposed offset 0x28 as `header_version`).
+    #[test]
+    fn issue_126_legacy_qcdt_extra_dt_roundtrip() {
+        use tempfile::TempDir;
+
+        for (magic, expected_kind, id_with_dt) in [
+            (b"QCDT", "QCDT", true),
+            (b"DTBH", "DTBH", false),
+        ] {
+            let mut qcdt = vec![0x5Au8; 6144];
+            qcdt[..4].copy_from_slice(magic);
+
+            let orig = BootImage {
+                header_version: 0,
+                page_size: 2048,
+                os_version: Some("6.0.1".to_string()),
+                os_patch_level: Some("2017-01".to_string()),
+                cmdline: "console=ttyHSL0,115200,n8".to_string(),
+                name: String::new(),
+                kernel_addr: 0x8000_8000,
+                ramdisk_addr: 0x8100_0000,
+                second_addr: 0x80F0_0000,
+                tags_addr: 0x8000_0100,
+                dtb_addr: 0,
+                kernel: vec![0x11u8; 3000],
+                ramdisk: sample_ramdisk(CompressionFormat::Gzip),
+                second: Vec::new(),
+                extra_dt: qcdt.clone(),
+                recovery_dtbo: Vec::new(),
+                dtb: Vec::new(),
+                boot_signature: Vec::new(),
+                gki_signature: Vec::new(),
+                id_includes_recovery_dtbo: false,
+                id_includes_extra_dt: id_with_dt,
+                original_size: 0,
+            };
+
+            let raw = orig.to_bytes().unwrap();
+            assert_eq!(read_u32_le(&raw, 40), qcdt.len() as u32);
+
+            let parsed = BootImage::parse(&raw).unwrap();
+            assert_eq!(parsed.header_version, 0);
+            assert_eq!(parsed.extra_dt, qcdt);
+            assert_eq!(parsed.id_includes_extra_dt, id_with_dt);
+            assert_eq!(parsed.payload_end_offset(), raw.len());
+
+            let info = parsed.inspect_info();
+            assert_eq!(info.extra_dt_size, qcdt.len());
+            assert_eq!(info.extra_dt_kind, Some(expected_kind));
+
+            let tmp = TempDir::new().unwrap();
+            let manifest = parsed.unpack_to("recovery", tmp.path()).unwrap();
+            assert!(manifest.has_extra_dt);
+            assert_eq!(fs::read(tmp.path().join(EXTRA_DT_FILENAME)).unwrap(), qcdt);
+
+            let repacked = BootImage::pack_from(tmp.path(), &manifest).unwrap();
+            assert_eq!(repacked.to_bytes().unwrap(), raw);
+        }
     }
 }

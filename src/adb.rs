@@ -75,7 +75,20 @@ pub fn parse_flash_slot(slot: Option<&str>) -> SlotTarget {
 pub fn infer_partition_name(image_path: &Path, data: &[u8]) -> String {
     match detect_image_kind(data) {
         Some(ImageKind::InitBoot) => return "init_boot".to_string(),
-        Some(ImageKind::VendorBoot) => return "vendor_boot".to_string(),
+        Some(ImageKind::VendorBoot) => {
+            if let Ok(Some(avb)) = crate::format::avb::extract_avb_footer_config(data) {
+                if !avb.partition_name.is_empty() {
+                    return avb.partition_name;
+                }
+            }
+            if let Some(stem) = image_path.file_stem().and_then(|s| s.to_str()) {
+                let clean = stem.strip_suffix(".repacked").unwrap_or(stem);
+                if clean == "vendor_kernel_boot" || clean.starts_with("vendor_kernel_boot_") {
+                    return "vendor_kernel_boot".to_string();
+                }
+            }
+            return "vendor_boot".to_string();
+        }
         Some(ImageKind::Vbmeta) => {
             if let Some(stem) = image_path.file_stem().and_then(|s| s.to_str()) {
                 let clean = stem.strip_suffix(".repacked").unwrap_or(stem);
@@ -108,22 +121,123 @@ pub fn infer_partition_name(image_path: &Path, data: &[u8]) -> String {
         .unwrap_or_else(|| "boot".to_string())
 }
 
+/// Whether `amg pull <partition>` should also pull `vbmeta.img` automatically.
+fn should_auto_pull_vbmeta(partition: &str) -> bool {
+    matches!(
+        partition,
+        "boot" | "init_boot" | "vendor_boot" | "vendor_kernel_boot" | "recovery"
+    )
+}
+
 /// Build standard Android `/dev/block/by-name/<partition><slot_suffix>` path.
 pub fn build_block_device_path(partition: &str, slot_suffix: &str) -> String {
     format!("/dev/block/by-name/{partition}{slot_suffix}")
 }
 
-/// Pull a partition image from a connected Android device via `adb`.
+/// Returns `true` if `target` explicitly requests pulling the live runtime Device Tree (`/sys/firmware/fdt`).
+pub fn is_runtime_fdt_target(target: &str) -> bool {
+    matches!(
+        target.trim().to_ascii_lowercase().as_str(),
+        "fdt" | "devicetree" | "device-tree"
+    )
+}
+
+/// Default local output filename for `amg pull <target>` when `-o/--output` is omitted.
+pub fn default_pull_output(target: &str) -> std::path::PathBuf {
+    if is_runtime_fdt_target(target) {
+        std::path::PathBuf::from("fdt.dtb")
+    } else {
+        std::path::PathBuf::from(format!("{target}.img"))
+    }
+}
+
+/// Write raw runtime FDT bytes to `dtb_output` and decompile a companion `.dts` next to it
+/// using the built-in pure-Rust FDT decompiler (no `dtc` required on host or device).
+pub fn write_pulled_fdt_and_dts(fdt_bytes: &[u8], dtb_output: &Path) -> Result<std::path::PathBuf> {
+    if fdt_bytes.len() < 40 || fdt_bytes[0..4] != crate::format::dtb::FDT_MAGIC {
+        return Err(AmgError::InvalidImage(format!(
+            "pulled runtime Device Tree is not a valid FDT blob ({} bytes)",
+            fdt_bytes.len()
+        )));
+    }
+    if let Some(parent) = dtb_output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(dtb_output, fdt_bytes)?;
+    let dts = crate::format::dtb::decompile_dtb(fdt_bytes)?;
+    let dts_output = dtb_output.with_extension("dts");
+    fs::write(&dts_output, dts)?;
+    Ok(dts_output)
+}
+
+/// Pull the live runtime Device Tree (`/sys/firmware/fdt`) from a connected device via `adb`,
+/// saving both `.dtb` and pure-Rust decompiled `.dts`.
+fn pull_runtime_fdt(serial: Option<&str>, use_su: bool, output: &Path) -> Result<()> {
+    const SYSFS_FDT: &str = "/sys/firmware/fdt";
+    info!(
+        "Pulling live runtime Device Tree ({SYSFS_FDT}) -> {} ...",
+        output.display()
+    );
+    let mut cmd = build_tool_cmd("adb", serial);
+    cmd.arg("exec-out");
+    let cat_script = format!("cat {SYSFS_FDT} 2>/dev/null");
+    if use_su {
+        cmd.args(["su", "-c", &cat_script]);
+    } else {
+        cmd.args(["sh", "-c", &cat_script]);
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let out = cmd.output().map_err(|e| {
+        AmgError::Device(format!(
+            "failed to invoke `adb` (is adb installed on PATH?): {e}"
+        ))
+    })?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return Err(AmgError::Device(format!(
+            "failed to read {SYSFS_FDT} from device (exit={}, bytes={}); ensure kernel CONFIG_PROC_DEVICETREE / sysfs fdt is enabled and root access is available",
+            out.status,
+            out.stdout.len()
+        )));
+    }
+
+    let dts_path = write_pulled_fdt_and_dts(&out.stdout, output)?;
+    info!(
+        "Pulled runtime Device Tree ({} bytes) -> {} & {}",
+        out.stdout.len(),
+        output.display(),
+        dts_path.display()
+    );
+    Ok(())
+}
+
+/// Pull a partition image (or live runtime Device Tree for `fdt`/`devicetree`/`dtb` fallback)
+/// from a connected Android device via `adb`.
 pub fn pull_partition(opts: &PullOptions<'_>) -> Result<()> {
     let use_su = ensure_adb_root(opts.serial)?;
+
+    if is_runtime_fdt_target(opts.partition) {
+        return pull_runtime_fdt(opts.serial, use_su, opts.output);
+    }
+
     let slot_suffix = resolve_slot_suffix(opts.serial, opts.partition, opts.slot)?;
+    if opts.partition.eq_ignore_ascii_case("dtb")
+        && resolve_block_device(opts.serial, use_su, opts.partition, &slot_suffix).is_err()
+    {
+        info!("No `dtb` block partition found on device; falling back to live /sys/firmware/fdt");
+        let dtb_out = if opts.output.extension().and_then(|e| e.to_str()) == Some("img") {
+            opts.output.with_extension("dtb")
+        } else {
+            opts.output.to_path_buf()
+        };
+        return pull_runtime_fdt(opts.serial, use_su, &dtb_out);
+    }
 
     pull_single_partition(opts.serial, use_su, opts.partition, &slot_suffix, opts.output)?;
 
-    if matches!(
-        opts.partition,
-        "boot" | "init_boot" | "vendor_boot" | "recovery"
-    ) {
+    if should_auto_pull_vbmeta(opts.partition) {
         let vbmeta_out = opts
             .output
             .parent()
@@ -333,13 +447,32 @@ fn pull_single_partition(
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
+    // Raw FRP images may contain secrets. Never reuse an existing file's permissions.
+    let private_output = if partition == "frp" {
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        Some(options.open(output)?)
+    } else {
+        None
+    };
     let mut child = cmd.spawn().map_err(|e| {
+        if private_output.is_some() {
+            let _ = fs::remove_file(output);
+        }
         AmgError::Device(format!(
             "failed to invoke `adb` (is adb installed on PATH?): {e}"
         ))
     })?;
 
-    let mut out_file = File::create(output)?;
+    let mut out_file = match private_output {
+        Some(file) => file,
+        None => File::create(output)?,
+    };
     let bytes_copied = {
         let stdout = child
             .stdout
@@ -390,6 +523,12 @@ fn resolve_slot_suffix(
     partition: &str,
     explicit_slot: Option<&str>,
 ) -> Result<String> {
+    if partition == "frp" {
+        if normalize_slot(explicit_slot).is_some_and(|s| !s.is_empty()) {
+            return Err(AmgError::InvalidArgument("FRP has no A/B slots".into()));
+        }
+        return Ok(String::new());
+    }
     if let Some(s) = normalize_slot(explicit_slot) {
         return Ok(s);
     }
@@ -409,12 +548,48 @@ fn resolve_slot_suffix(
     }
 }
 
+fn frp_candidates(property: &str) -> Result<Vec<&str>> {
+    let mut paths = vec!["/dev/block/by-name/frp", "/dev/block/bootdevice/by-name/frp"];
+    if !property.is_empty() && !paths.contains(&property) {
+        // Only pass simple absolute block paths to the remote shell.
+        if !property.starts_with("/dev/block/")
+            || property.split('/').skip(1).any(|part| {
+                matches!(part, "" | "." | "..")
+                    || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b))
+            })
+        {
+            return Err(AmgError::Device("Unsupported ro.frp.pst path".into()));
+        }
+        paths.insert(0, property);
+    }
+    Ok(paths)
+}
+
 fn resolve_block_device(
     serial: Option<&str>,
     use_su: bool,
     partition: &str,
     slot_suffix: &str,
 ) -> Result<String> {
+    if partition == "frp" {
+        let property = run_tool_stdout("adb", serial, &["shell", "getprop", "ro.frp.pst"])?;
+        let property = property.trim();
+        let paths = frp_candidates(property)?;
+        let script = format!(
+            r#"for p in {}; do if [ -b "$p" ]; then echo "$p"; break; fi; done"#,
+            paths.join(" ")
+        );
+        let script = if use_su { format!("'{script}'") } else { script };
+        let result = run_adb_shell(serial, use_su, &script)?;
+        if paths.contains(&result.trim()) {
+            return Ok(result.trim().to_owned());
+        }
+        return Err(AmgError::Device(format!(
+            "No accessible FRP block device (ro.frp.pst={}). Checked: {}",
+            if property.is_empty() { "<unset>" } else { property },
+            paths.join(", ")
+        )));
+    }
     let primary = build_block_device_path(partition, slot_suffix);
     let fallback = format!("/dev/block/bootdevice/by-name/{partition}{slot_suffix}");
     let check_cmd = format!(
@@ -484,6 +659,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frp_paths_prefer_configured_block_device() {
+        let path = "/dev/block/platform/vendor.0/by-name/pdb";
+        assert_eq!(frp_candidates(path).unwrap()[0], path);
+        assert_eq!(frp_candidates("").unwrap().len(), 2);
+        assert_eq!(frp_candidates("/dev/block/by-name/frp").unwrap().len(), 2);
+        for bad in ["/data/file", "/dev/block/../x", "/dev/block/x;echo"] {
+            assert!(frp_candidates(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn frp_pull_is_unslotted() {
+        assert_eq!(resolve_slot_suffix(None, "frp", None).unwrap(), "");
+        assert!(resolve_slot_suffix(None, "frp", Some("a")).is_err());
+        assert!(!should_auto_pull_vbmeta("frp"));
+        assert_eq!(default_pull_output("frp"), Path::new("frp.img"));
+    }
+
+    #[test]
     fn normalize_slot_handles_variants() {
         assert_eq!(normalize_slot(None), None);
         assert_eq!(normalize_slot(Some("a")), Some("_a".to_string()));
@@ -525,6 +719,43 @@ mod tests {
             infer_partition_name(Path::new("anything.img"), &vb),
             "vendor_boot"
         );
+        assert_eq!(
+            infer_partition_name(Path::new("vendor_kernel_boot.repacked.img"), &vb),
+            "vendor_kernel_boot"
+        );
+        assert_eq!(
+            infer_partition_name(Path::new("vendor_kernel_boot_a.img"), &vb),
+            "vendor_kernel_boot"
+        );
+
+        // AVB footer partition_name takes precedence even when the file is renamed.
+        let vkb_avb_cfg = crate::format::avb::AvbFooterConfig {
+            partition_name: "vendor_kernel_boot".to_string(),
+            partition_size: 65536,
+            required_libavb_version_major: 1,
+            required_libavb_version_minor: 0,
+            algorithm: crate::format::avb::AvbAlgorithmType::None,
+            hash_algorithm: "sha256".to_string(),
+            salt_hex: "01020304".to_string(),
+            rollback_index: 0,
+            rollback_index_location: 0,
+            flags: 0,
+            hash_flags: 0,
+            release_string: Some("avbtool 1.2.0".to_string()),
+            props: Default::default(),
+            raw_extra_descriptors_hex: Vec::new(),
+            original: None,
+        };
+        let vkb_signed =
+            crate::format::avb::append_hash_footer(&vb, &vkb_avb_cfg, None).unwrap();
+        assert_eq!(
+            infer_partition_name(Path::new("renamed_image.img"), &vkb_signed),
+            "vendor_kernel_boot"
+        );
+
+        assert!(should_auto_pull_vbmeta("vendor_kernel_boot"));
+        assert!(should_auto_pull_vbmeta("vendor_boot"));
+        assert!(!should_auto_pull_vbmeta("vbmeta"));
 
         let mut avb = vec![0u8; 64];
         avb[0..4].copy_from_slice(b"AVB0");
@@ -562,5 +793,66 @@ mod tests {
             build_block_device_path("misc", ""),
             "/dev/block/by-name/misc"
         );
+    }
+
+    #[test]
+    fn runtime_fdt_pull_helpers_and_decompile_roundtrip() {
+        use tempfile::TempDir;
+
+        assert!(is_runtime_fdt_target("fdt"));
+        assert!(is_runtime_fdt_target("FDT"));
+        assert!(is_runtime_fdt_target("devicetree"));
+        assert!(is_runtime_fdt_target("device-tree"));
+        assert!(!is_runtime_fdt_target("boot"));
+        assert!(!is_runtime_fdt_target("dtb"));
+
+        assert_eq!(default_pull_output("fdt"), Path::new("fdt.dtb"));
+        assert_eq!(default_pull_output("devicetree"), Path::new("fdt.dtb"));
+        assert_eq!(default_pull_output("boot"), Path::new("boot.img"));
+
+        // Minimal valid FDT v17 binary (root node with `model = "test"`).
+        let strings = b"model\0";
+        let mut struct_blk = Vec::new();
+        struct_blk.extend_from_slice(&1u32.to_be_bytes()); // FDT_BEGIN_NODE
+        struct_blk.extend_from_slice(&[0u8; 4]); // "" + pad
+        struct_blk.extend_from_slice(&3u32.to_be_bytes()); // FDT_PROP
+        struct_blk.extend_from_slice(&5u32.to_be_bytes()); // len = "test\0"
+        struct_blk.extend_from_slice(&0u32.to_be_bytes()); // nameoff = 0 ("model")
+        struct_blk.extend_from_slice(b"test\0\0\0\0"); // 4-byte aligned
+        struct_blk.extend_from_slice(&2u32.to_be_bytes()); // FDT_END_NODE
+        struct_blk.extend_from_slice(&9u32.to_be_bytes()); // FDT_END
+
+        let off_mem_rsvmap = 40u32;
+        let mem_rsvmap = [0u8; 16];
+        let off_dt_struct = off_mem_rsvmap + mem_rsvmap.len() as u32;
+        let off_dt_strings = off_dt_struct + struct_blk.len() as u32;
+        let totalsize = off_dt_strings + strings.len() as u32;
+
+        let mut fdt = Vec::new();
+        fdt.extend_from_slice(&crate::format::dtb::FDT_MAGIC);
+        fdt.extend_from_slice(&totalsize.to_be_bytes());
+        fdt.extend_from_slice(&off_dt_struct.to_be_bytes());
+        fdt.extend_from_slice(&off_dt_strings.to_be_bytes());
+        fdt.extend_from_slice(&off_mem_rsvmap.to_be_bytes());
+        fdt.extend_from_slice(&17u32.to_be_bytes()); // version
+        fdt.extend_from_slice(&16u32.to_be_bytes()); // last_comp_version
+        fdt.extend_from_slice(&0u32.to_be_bytes()); // boot_cpuid_phys
+        fdt.extend_from_slice(&(strings.len() as u32).to_be_bytes());
+        fdt.extend_from_slice(&(struct_blk.len() as u32).to_be_bytes());
+        fdt.extend_from_slice(&mem_rsvmap);
+        fdt.extend_from_slice(&struct_blk);
+        fdt.extend_from_slice(strings);
+
+        let tmp = TempDir::new().unwrap();
+        let dtb_out = tmp.path().join("device.dtb");
+        let dts_out = write_pulled_fdt_and_dts(&fdt, &dtb_out).unwrap();
+        assert_eq!(dts_out, tmp.path().join("device.dts"));
+        assert_eq!(fs::read(&dtb_out).unwrap(), fdt);
+        let dts_text = fs::read_to_string(&dts_out).unwrap();
+        assert!(dts_text.contains("/dts-v1/;"));
+        assert!(dts_text.contains("model = \"test\";"));
+
+        // Invalid magic rejected
+        assert!(write_pulled_fdt_and_dts(b"not_an_fdt", &dtb_out).is_err());
     }
 }
