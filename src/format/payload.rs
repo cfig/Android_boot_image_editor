@@ -14,7 +14,7 @@ use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey};
 use rsa::signature::{SignatureEncoding, Signer};
 use rsa::traits::PublicKeyParts;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -1429,7 +1429,7 @@ impl StreamingZipWriter {
 }
 
 /// Build a deterministic self-signed X.509 DER certificate for a custom `priv_key`.
-pub(crate) fn build_ota_signing_cert_der(priv_key: &RsaPrivateKey) -> Result<Vec<u8>> {
+pub(crate) fn build_ota_signing_cert_der(priv_key: &PrivateKey) -> Result<Vec<u8>> {
     let spki_der = priv_key
         .to_public_key()
         .to_public_key_der()
@@ -1442,7 +1442,7 @@ pub(crate) fn build_ota_signing_cert_der(priv_key: &RsaPrivateKey) -> Result<Vec
 pub(crate) fn sign_zip_whole_file_with_cert(
     zip_path: &Path,
     eocd_offset: u64,
-    priv_key: &RsaPrivateKey,
+    priv_key: &PrivateKey,
     cert_der: &[u8],
 ) -> Result<()> {
     sign_zip_whole_file_with_cert_alg(zip_path, eocd_offset, priv_key, cert_der, false, &[])
@@ -1454,7 +1454,7 @@ pub(crate) fn sign_zip_whole_file_with_cert(
 pub(crate) fn sign_zip_whole_file_with_cert_alg(
     zip_path: &Path,
     eocd_offset: u64,
-    priv_key: &RsaPrivateKey,
+    priv_key: &PrivateKey,
     cert_der: &[u8],
     use_sha1: bool,
     comment_prefix: &[u8],
@@ -1723,12 +1723,12 @@ fn decode_pem_der(pem: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Load the OTA signing keypair `(RsaPrivateKey, cert_der, human_label)`:
+/// Load the OTA signing keypair `(PrivateKey, cert_der, human_label)`:
 /// - When `key_path` is `None`, uses the bundled official AOSP `testkey.pk8` + `testkey.x509.pem`.
 /// - When `key_path` is `Some(path)`, loads the custom PEM/PK8 key and generates a matching X.509 cert.
 pub(crate) fn load_ota_signing_key_and_cert(
     key_path: Option<&Path>,
-) -> Result<(RsaPrivateKey, Vec<u8>, String)> {
+) -> Result<(PrivateKey, Vec<u8>, String)> {
     match key_path {
         None => {
             let key = load_payload_rsa_key(None)?;
@@ -1747,16 +1747,16 @@ pub(crate) fn load_ota_signing_key_and_cert(
     }
 }
 
-pub(crate) fn load_payload_rsa_key(key_path: Option<&Path>) -> Result<RsaPrivateKey> {
+pub(crate) fn load_payload_rsa_key(key_path: Option<&Path>) -> Result<PrivateKey> {
     let raw = match key_path {
         Some(p) => fs::read(p)?,
         None => DEFAULT_OTA_TESTKEY_PEM.as_bytes().to_vec(),
     };
     if let Ok(pem) = std::str::from_utf8(&raw) {
-        if let Ok(k) = RsaPrivateKey::from_pkcs8_pem(pem) {
+        if let Ok(k) = PrivateKey::from_pkcs8_pem(pem) {
             return Ok(k);
         }
-        if let Ok(k) = RsaPrivateKey::from_pkcs1_pem(pem) {
+        if let Ok(k) = PrivateKey::from_pkcs1_pem(pem) {
             return Ok(k);
         }
     }
@@ -1764,23 +1764,23 @@ pub(crate) fn load_payload_rsa_key(key_path: Option<&Path>) -> Result<RsaPrivate
         .map_err(|e| AmgError::Avb(format!("failed to parse RSA private key (PEM/PK8): {e}")))
 }
 
-pub(crate) fn sign_rsa_pkcs1v15_sha256(key: &RsaPrivateKey, data: &[u8]) -> Vec<u8> {
+pub(crate) fn sign_rsa_pkcs1v15_sha256(key: &PrivateKey, data: &[u8]) -> Vec<u8> {
     let sk = SigningKey::<Sha256>::new(key.clone());
     sk.sign(data).to_vec()
 }
 
-pub(crate) fn sign_rsa_pkcs1v15_sha1(key: &RsaPrivateKey, data: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn sign_rsa_pkcs1v15_sha1(key: &PrivateKey, data: &[u8]) -> Result<Vec<u8>> {
     let digest = sha1::Sha1::digest(data);
     sign_rsa_pkcs1v15_prehash_sha1(key, &digest)
 }
 
-fn sign_rsa_pkcs1v15_prehash_sha256(key: &RsaPrivateKey, digest: &[u8]) -> Result<Vec<u8>> {
+fn sign_rsa_pkcs1v15_prehash_sha256(key: &PrivateKey, digest: &[u8]) -> Result<Vec<u8>> {
     use rsa::pkcs1v15::Pkcs1v15Sign;
     key.sign(Pkcs1v15Sign::new::<Sha256>(), digest)
         .map_err(|e| AmgError::Avb(format!("payload RSA signing failed: {e}")))
 }
 
-fn sign_rsa_pkcs1v15_prehash_sha1(key: &RsaPrivateKey, digest: &[u8]) -> Result<Vec<u8>> {
+fn sign_rsa_pkcs1v15_prehash_sha1(key: &PrivateKey, digest: &[u8]) -> Result<Vec<u8>> {
     use rsa::pkcs1v15::Pkcs1v15Sign;
     // RFC 3447 §9.2 DigestInfo prefix for SHA-1 (OID 1.3.14.3.2.26, NULL, OCTET STRING len 20)
     const SHA1_DIGEST_INFO_PREFIX: [u8; 15] = [

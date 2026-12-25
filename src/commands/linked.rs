@@ -1,7 +1,8 @@
 //! Link exactly one partition to a verified standalone vbmeta in the workspace.
 use super::*;
 use crate::format::avb::{
-    compute_hash, update_linked_hash, AvbFooter, LinkedVbmeta, AVB_FOOTER_SIZE,
+    compute_hash, update_linked_chain_pubkey, update_linked_hash, AvbFooter, LinkedSignOutcome,
+    LinkedVbmeta, AVB_FOOTER_SIZE,
 };
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -118,6 +119,7 @@ fn verify(vb: &VbmetaImage, name: &str, image: &[u8]) -> Result<(usize, &'static
 }
 
 pub(super) struct Pending {
+    source: PathBuf,
     bytes: Vec<u8>,
     vb: VbmetaImage,
     link: LinkedVbmeta,
@@ -181,7 +183,12 @@ pub(super) fn discover(
         image_sha256: sha(image),
         baseline_sha256: String::new(),
     };
-    Ok(Some(Pending { bytes, vb, link }))
+    Ok(Some(Pending {
+        source: path,
+        bytes,
+        vb,
+        link,
+    }))
 }
 
 pub(super) fn association(m: &AmgManifest) -> Option<&LinkedVbmeta> {
@@ -222,6 +229,7 @@ pub(super) fn save(
     data: &[u8],
 ) -> Result<()> {
     if let Some(Pending {
+        source,
         bytes,
         vb,
         mut link,
@@ -234,7 +242,8 @@ pub(super) fn save(
         fs::write(sub.join("original.bin"), bytes)?;
         fs::write(sub.join("partition.bin"), data)?;
         info!(
-            "Linked {} ({}) -> {}",
+            "Linked vbmeta {} ({}, {}) -> {}",
+            source.display(),
             link.partition_name,
             link.descriptor_type,
             sub.display()
@@ -247,6 +256,34 @@ pub(super) fn save(
         }
     }
     manifest.save(dir)
+}
+
+fn log_linked_sign_outcome(target: &str, outcome: &LinkedSignOutcome) {
+    match outcome {
+        LinkedSignOutcome::Unsigned => {}
+        LinkedSignOutcome::MatchedOriginal {
+            algorithm,
+            key_label,
+        } => {
+            info!("Re-signed {target} ({algorithm}) with matching original key ({key_label})");
+        }
+        LinkedSignOutcome::KeyChanged {
+            algorithm,
+            original_label,
+            new_label,
+            fallback_testkey,
+        } => {
+            if *fallback_testkey {
+                warn!(
+                    "No private key for {target} ({algorithm}); fell back to built-in AOSP test key ({original_label} -> {new_label})"
+                );
+            } else {
+                warn!(
+                    "Re-signed {target} ({algorithm}) with supplied key (key changed: {original_label} -> {new_label})"
+                );
+            }
+        }
+    }
 }
 
 fn sign_boot_if_needed(
@@ -272,15 +309,24 @@ fn sign_boot_if_needed(
     let old = blobs(&image);
     if image.resign_v4_signatures(key)? {
         let new = blobs(&image);
-        if key.is_none()
-            || new.len() != old.len()
-            || old.iter().zip(&new).any(|(a, b)| {
-                a.public_key != b.public_key
-                    || a.algorithm != b.algorithm
-                    || b.signature_valid != Some(true)
-            })
+        if new.len() != old.len()
+            || old
+                .iter()
+                .zip(&new)
+                .any(|(a, b)| a.algorithm != b.algorithm || b.signature_valid != Some(true))
         {
-            return Err(err("changed GKI signatures require matching --key"));
+            return Err(err("failed to re-sign GKI boot_signature"));
+        }
+        let all_matched = old
+            .iter()
+            .zip(&new)
+            .all(|(a, b)| a.public_key == b.public_key);
+        if all_matched {
+            info!("Re-signed GKI boot_signature with matching original key");
+        } else if key.is_none() {
+            warn!("No private key for GKI boot_signature; fell back to built-in AOSP test key");
+        } else {
+            warn!("Re-signed GKI boot_signature with supplied key (signing key changed)");
         }
         let mut signed = image.to_bytes()?;
         append_samsung_trailer_if_present(&mut signed, dir, b.samsung_trailer.as_ref())?;
@@ -294,15 +340,17 @@ fn rebuild_image(
     raw: &[u8],
     name: &str,
     key: Option<&Path>,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     let Some((mut f, inner)) = embedded(&original)? else {
-        return Ok(raw.to_vec());
+        return Ok((raw.to_vec(), None));
     };
     let (i, _) = descriptor(&inner, name)?;
     let old = f.vbmeta_offset as usize;
     let size = f.vbmeta_size as usize;
     let mut block = original[old..old + size].to_vec();
-    update_linked_hash(&mut block, i, raw, key, "--key")?;
+    let outcome = update_linked_hash(&mut block, i, raw, key)?;
+    log_linked_sign_outcome(name, &outcome);
+    let new_pk = VbmetaImage::parse(&block)?.public_key;
     let start = if raw.len() == f.original_image_size as usize {
         old
     } else {
@@ -318,7 +366,7 @@ fn rebuild_image(
     f.original_image_size = raw.len() as u64;
     f.vbmeta_offset = start as u64;
     original[footer_pos..].copy_from_slice(&f.to_bytes());
-    Ok(original)
+    Ok((original, Some(new_pk)))
 }
 
 fn write_pair(path: &Path, image: &[u8], root: &[u8]) -> Result<()> {
@@ -406,15 +454,17 @@ pub(super) fn pack(
     let mut raw = payload(dir, m)?;
     if sha(&raw) != link.baseline_sha256 {
         sign_boot_if_needed(dir, m, &mut raw, key)?;
-        image = rebuild_image(image, &raw, name, key)?;
+        let (rebuilt_image, new_child_pk) = rebuild_image(image, &raw, name, key)?;
+        image = rebuilt_image;
         if kind == "hash" {
-            update_linked_hash(
-                &mut root,
-                i,
-                &raw,
-                vbmeta_key.or(key),
-                "--vbmeta-key or --key",
-            )?;
+            let outcome = update_linked_hash(&mut root, i, &raw, vbmeta_key.or(key))?;
+            log_linked_sign_outcome("vbmeta", &outcome);
+        } else if kind == "chain_partition" {
+            if let Some(child_pk) = new_child_pk {
+                let outcome =
+                    update_linked_chain_pubkey(&mut root, i, &child_pk, vbmeta_key.or(key))?;
+                log_linked_sign_outcome("vbmeta", &outcome);
+            }
         }
     }
     let rebuilt = VbmetaImage::parse(&root)?;

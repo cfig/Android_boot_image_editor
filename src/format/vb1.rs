@@ -22,7 +22,7 @@ use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs1v15::{Signature, SigningKey, VerifyingKey};
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePublicKey};
 use rsa::signature::{SignatureEncoding, Signer, Verifier};
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::Sha256;
@@ -347,7 +347,7 @@ fn parse_vb1_internal(image_data: &[u8], payload_end: usize) -> Result<Option<Pa
     // Verify RSA PKCS#1 v1.5 SHA-256 signature using the certificate's SPKI.
     let signature_valid = if (authenticated_length as usize) <= image_data.len() {
         extract_spki_from_x509(&cert_der).and_then(|spki| {
-            let pub_key = RsaPublicKey::from_public_key_der(&spki).ok()?;
+            let pub_key = PublicKey::from_public_key_der(&spki).ok()?;
             let vk = VerifyingKey::<Sha256>::new(pub_key);
             let sig = Signature::try_from(sig_bytes).ok()?;
             let mut msg = Vec::with_capacity(authenticated_length as usize + attr_der.len());
@@ -401,7 +401,7 @@ fn extract_spki_from_x509(cert_der: &[u8]) -> Option<Vec<u8>> {
 
 /// Build a minimal valid self-signed X.509 v3 DER certificate embedding `spki_der`.
 pub(crate) fn build_minimal_self_signed_x509(
-    priv_key: &RsaPrivateKey,
+    priv_key: &PrivateKey,
     spki_der: &[u8],
 ) -> Result<Vec<u8>> {
     // DN: CN=Android
@@ -443,21 +443,21 @@ pub(crate) fn build_minimal_self_signed_x509(
     Ok(der_tlv(TAG_SEQUENCE, &cert_body))
 }
 
-fn load_rsa_private_key(key_path: Option<&Path>) -> Result<RsaPrivateKey> {
+fn load_rsa_private_key(key_path: Option<&Path>) -> Result<PrivateKey> {
     let raw = match key_path {
         Some(p) => fs::read(p)?,
         None => {
-            return RsaPrivateKey::from_pkcs8_pem(DEFAULT_VERITY_KEY_PEM)
+            return PrivateKey::from_pkcs8_pem(DEFAULT_VERITY_KEY_PEM)
                 .map_err(|e| AmgError::Avb(format!("failed to parse built-in verity key: {e}")));
         }
     };
     if let Ok(pem) = std::str::from_utf8(&raw) {
-        if let Ok(key) = RsaPrivateKey::from_pkcs8_pem(pem).or_else(|_| RsaPrivateKey::from_pkcs1_pem(pem)) {
+        if let Ok(key) = PrivateKey::from_pkcs8_pem(pem).or_else(|_| PrivateKey::from_pkcs1_pem(pem)) {
             return Ok(key);
         }
     }
-    RsaPrivateKey::from_pkcs8_der(&raw)
-        .or_else(|_| RsaPrivateKey::from_pkcs1_der(&raw))
+    PrivateKey::from_pkcs8_der(&raw)
+        .or_else(|_| PrivateKey::from_pkcs1_der(&raw))
         .map_err(|e| {
             AmgError::Avb(format!(
                 "failed to parse RSA private key (PEM or PKCS#8/PKCS#1 DER): {e}"
@@ -691,7 +691,7 @@ mod tests {
         // Passing the same key as raw PKCS#8 DER (.pk8) via --key must produce identical output.
         let tmp = tempfile::tempdir().unwrap();
         let pk8_path = tmp.path().join("verity.pk8");
-        let priv_key = RsaPrivateKey::from_pkcs8_pem(DEFAULT_VERITY_KEY_PEM).unwrap();
+        let priv_key = PrivateKey::from_pkcs8_pem(DEFAULT_VERITY_KEY_PEM).unwrap();
         fs::write(&pk8_path, priv_key.to_pkcs8_der().unwrap().as_bytes()).unwrap();
         let (signed_pk8, _) =
             append_vb1_signature(&payload, &cfg, None, Some(&pk8_path)).unwrap();

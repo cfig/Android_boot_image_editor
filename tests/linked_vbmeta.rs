@@ -139,11 +139,34 @@ fn hash_updates_offline_and_preserves_other_descriptors() {
         orig
     );
     fs::write(out.join("bootconfig"), b"example=2\n").unwrap();
-    cli(&work, &["pack"], false);
+    // Missing --key falls back to built-in AOSP test key (which matches this fixture's key).
+    let fb = cli(&work, &["pack", "-o", "fallback/vkb.img"], true);
+    let fb_out = String::from_utf8_lossy(&fb.stdout);
+    assert!(
+        fb_out.contains("with matching original key"),
+        "stdout: {fb_out}"
+    );
+    cli(
+        &work,
+        &[
+            "avb",
+            "verify",
+            "fallback/vbmeta.repacked.img",
+            "--image",
+            "vendor_kernel_boot=fallback/vkb.img",
+        ],
+        true,
+    );
+    // Incompatible algorithm/key-size (RSA-4096 for RSA-2048 vbmeta) still fails cleanly.
     cli(&work, &["pack", "--key", "../other.pem"], false);
     assert!(!out.join("vendor_kernel_boot.repacked.img").exists());
     assert!(!out.join("vbmeta.repacked.img").exists());
-    cli(&work, &["pack", "--key", "../key.pem"], true);
+    let matched = cli(&work, &["pack", "--key", "../key.pem"], true);
+    assert!(
+        String::from_utf8_lossy(&matched.stdout).contains("with matching original key"),
+        "stdout: {}",
+        String::from_utf8_lossy(&matched.stdout)
+    );
     let updated = fs::read(out.join("vbmeta.repacked.img")).unwrap();
     let before = VbmetaImage::parse(&orig).unwrap();
     let after = VbmetaImage::parse(&updated).unwrap();
@@ -191,8 +214,31 @@ fn explicit_chain_changed_partition_reuses_root() {
         true,
     );
     fs::write(work.join("out/bootconfig"), b"new\n").unwrap();
-    cli(&work, &["pack"], false);
-    cli(&work, &["pack", "--key", "../key.pem"], true);
+    // Missing --key falls back to built-in AOSP test key (matches this fixture's key).
+    let fb = cli(&work, &["pack", "-o", "fallback/vkb.img"], true);
+    assert!(
+        String::from_utf8_lossy(&fb.stdout).contains("with matching original key"),
+        "stdout: {}",
+        String::from_utf8_lossy(&fb.stdout)
+    );
+    cli(
+        &work,
+        &[
+            "avb",
+            "verify",
+            "fallback/vbmeta.repacked.img",
+            "--image",
+            "vendor_kernel_boot=fallback/vkb.img",
+        ],
+        true,
+    );
+    // Matching --key re-signs child with original key and reuses root vbmeta unchanged.
+    let matched = cli(&work, &["pack", "--key", "../key.pem"], true);
+    assert!(
+        String::from_utf8_lossy(&matched.stdout).contains("with matching original key"),
+        "stdout: {}",
+        String::from_utf8_lossy(&matched.stdout)
+    );
     assert_eq!(
         fs::read(work.join("out/vbmeta.repacked.img")).unwrap(),
         fs::read(dir.join("custom.img")).unwrap()
@@ -378,4 +424,77 @@ fn footerless_fallback_and_ambiguous_descriptor() {
     let result = cli(&work, UNPACK, true);
     assert!(String::from_utf8_lossy(&result.stdout).contains("ambiguous descriptors"));
     assert!(!work.join("out/vbmeta").exists());
+}
+
+#[test]
+fn fallback_to_testkey_warns_when_original_private_key_missing() {
+    for chain in [false, true] {
+        let tmp = fixture(chain);
+        let dir = tmp.path();
+        let work = dir.join("work");
+        let vkb_path = dir.join("vendor_kernel_boot.img");
+        let vb_path = dir.join("vbmeta.img");
+
+        let raw = erase_avb_footer(&fs::read(&vkb_path).unwrap()).unwrap();
+        let mut cfg = extract_avb_footer_config(&fs::read(&vkb_path).unwrap())
+            .unwrap()
+            .unwrap();
+        let mut vb = VbmetaImage::parse(&fs::read(&vb_path).unwrap()).unwrap();
+
+        // Generate a fresh RSA-2048 key simulating an OEM private key not built into amg.
+        let oem_key_path = dir.join("oem_rsa2048.pem");
+        let gen = Command::new("openssl")
+            .args(["genrsa", "-out", oem_key_path.to_str().unwrap(), "2048"])
+            .output()
+            .unwrap();
+        assert!(gen.status.success(), "{gen:?}");
+
+        cfg.algorithm = if chain {
+            AvbAlgorithmType::Sha256Rsa2048
+        } else {
+            AvbAlgorithmType::None
+        };
+        let signed_vkb = append_hash_footer(
+            &raw,
+            &cfg,
+            if chain { Some(&oem_key_path) } else { None },
+        )
+        .unwrap();
+        fs::write(&vkb_path, &signed_vkb).unwrap();
+
+        vb.algorithm = AvbAlgorithmType::Sha256Rsa2048;
+        if chain {
+            let child_pk = android_boot_image_editor::format::avb::extract_public_key_from_bytes(
+                &signed_vkb,
+            )
+            .unwrap();
+            if let AvbDescriptor::ChainPartition(cp) = &mut vb.descriptors[1] {
+                cp.public_key = child_pk;
+            }
+        }
+        let signed_vb = vb.build_and_sign(Some(&oem_key_path)).unwrap();
+        fs::write(&vb_path, &signed_vb).unwrap();
+
+        cli(&work, UNPACK, true);
+        fs::write(work.join("out/bootconfig"), b"edited=1\n").unwrap();
+
+        // Pack without --key: must succeed using built-in AOSP testkey_rsa2048 with WARNING.
+        let res = cli(&work, &["pack"], true);
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        assert!(
+            stdout.contains("fell back to built-in AOSP test key"),
+            "chain={chain}, stdout: {stdout}"
+        );
+        cli(
+            &work,
+            &[
+                "avb",
+                "verify",
+                "out/vbmeta.repacked.img",
+                "--image",
+                "vendor_kernel_boot=out/vendor_kernel_boot.repacked.img",
+            ],
+            true,
+        );
+    }
 }

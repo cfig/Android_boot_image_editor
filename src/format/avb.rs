@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use rsa::traits::{PublicKeyParts, SignatureScheme};
-use rsa::{BigUint, Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
+use rsa::{BoxedUint, Pkcs1v15Sign, PrivateKey, PublicKey};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
@@ -1653,8 +1653,8 @@ pub fn extract_public_key_from_bytes(data: &[u8]) -> Result<Vec<u8>> {
             if let Ok(priv_key) = load_private_key_pem(text) {
                 return encode_avb_public_key(&priv_key.to_public_key());
             }
-            if let Ok(pub_key) = RsaPublicKey::from_public_key_pem(text)
-                .or_else(|_| RsaPublicKey::from_pkcs1_pem(text))
+            if let Ok(pub_key) = PublicKey::from_public_key_pem(text)
+                .or_else(|_| PublicKey::from_pkcs1_pem(text))
             {
                 return encode_avb_public_key(&pub_key);
             }
@@ -2222,14 +2222,14 @@ pub fn compute_hash(hash_algorithm: &str, salt: &[u8], payload: &[u8]) -> Result
     }
 }
 
-fn load_private_key_pem(pem: &str) -> Result<RsaPrivateKey> {
-    RsaPrivateKey::from_pkcs8_pem(pem)
-        .or_else(|_| RsaPrivateKey::from_pkcs1_pem(pem))
+fn load_private_key_pem(pem: &str) -> Result<PrivateKey> {
+    PrivateKey::from_pkcs8_pem(pem)
+        .or_else(|_| PrivateKey::from_pkcs1_pem(pem))
         .map_err(|e| AmgError::Avb(format!("failed to parse RSA PEM private key: {e}")))
 }
 
 enum SigningKey {
-    Rsa(Box<RsaPrivateKey>),
+    Rsa(Box<PrivateKey>),
     MlDsa65(ml_dsa::SigningKey<ml_dsa::MlDsa65>),
     MlDsa87(ml_dsa::SigningKey<ml_dsa::MlDsa87>),
 }
@@ -2252,16 +2252,13 @@ impl SigningKey {
 // seed-only form used by other RFC 9881 implementations.
 fn parse_mldsa_pem(pem: &str) -> Result<Option<(AvbAlgorithmType, SigningKey)>> {
     use rsa::pkcs8::{
-        der::{
-            asn1::{OctetStringRef, SequenceOf},
-            Decode,
-        },
-        PrivateKeyInfo, SecretDocument,
+        der::{asn1::OctetStringRef, Reader, SliceReader},
+        PrivateKeyInfoRef, SecretDocument,
     };
     let Ok(("PRIVATE KEY", doc)) = SecretDocument::from_pem(pem) else {
         return Ok(None);
     };
-    let Ok(info) = doc.decode_msg::<PrivateKeyInfo>() else {
+    let Ok(info) = doc.decode_msg::<PrivateKeyInfoRef>() else {
         return Ok(None);
     };
     let alg = match info.algorithm.oid.to_string().as_str() {
@@ -2273,14 +2270,21 @@ fn parse_mldsa_pem(pem: &str) -> Result<Option<(AvbAlgorithmType, SigningKey)>> 
     if info.algorithm.parameters.is_some() {
         return Err(invalid());
     }
-    let (seed, expanded) = match info.private_key {
+    let (seed, expanded) = match info.private_key.as_bytes() {
         [0x80, 32, seed @ ..] => (seed, None),
         bytes => {
-            let pair = SequenceOf::<OctetStringRef, 2>::from_der(bytes).map_err(|_| invalid())?;
-            (
-                pair.get(0).ok_or_else(invalid)?.as_bytes(),
-                Some(pair.get(1).ok_or_else(invalid)?.as_bytes()),
-            )
+            let mut reader = SliceReader::new(bytes).map_err(|_| invalid())?;
+            let (s, e) = reader
+                .sequence(|r| {
+                    let s = r.decode::<&OctetStringRef>()?.as_bytes();
+                    let e = r.decode::<&OctetStringRef>()?.as_bytes();
+                    Ok((s, e))
+                })
+                .map_err(|_: rsa::pkcs8::der::Error| invalid())?;
+            if !reader.is_finished() {
+                return Err(invalid());
+            }
+            (s, Some(e))
         }
     };
     let seed = ml_dsa::Seed::try_from(seed).map_err(|_| invalid())?;
@@ -2354,29 +2358,46 @@ fn resolve_signing_key(
     ))
 }
 
-/// Encode an `RsaPublicKey` into AOSP `AvbRSAPublicKeyHeader` binary format.
-fn encode_avb_public_key(pub_key: &RsaPublicKey) -> Result<Vec<u8>> {
+/// Encode a `PublicKey` into AOSP `AvbRSAPublicKeyHeader` binary format.
+fn encode_avb_public_key(pub_key: &PublicKey) -> Result<Vec<u8>> {
     let key_bytes = pub_key.size();
     let key_bits = (key_bytes * 8) as u32;
     let n = pub_key.n();
 
-    let n_be = n.to_bytes_be();
-    if n_be.len() > key_bytes {
+    let n_be = n.to_be_bytes();
+    let n_be_trimmed = n_be
+        .iter()
+        .position(|&b| b != 0)
+        .map_or(&n_be[..0], |i| &n_be[i..]);
+    if n_be_trimmed.len() > key_bytes {
         return Err(AmgError::Avb("RSA modulus exceeds key size".into()));
     }
     let mut modulus = vec![0u8; key_bytes];
-    modulus[key_bytes - n_be.len()..].copy_from_slice(&n_be);
+    modulus[key_bytes - n_be_trimmed.len()..].copy_from_slice(n_be_trimmed);
 
     // n0inv = -n^{-1} mod 2^32
     let n_low32 = u32::from_be_bytes(modulus[key_bytes - 4..].try_into().unwrap());
     let n0inv = compute_n0inv(n_low32);
 
     // rr = R^2 mod n, where R = 2^key_bits
-    let r2 = BigUint::from(1u32) << (2 * key_bits as usize);
-    let rr_val = r2 % n;
-    let rr_be = rr_val.to_bytes_be();
+    let wide_bits = 2 * key_bits + 64;
+    let r2 = BoxedUint::one_with_precision(wide_bits)
+        .shl_vartime(2 * key_bits)
+        .ok_or_else(|| AmgError::Avb("RSA RR shift overflow".into()))?;
+    let n_wide = BoxedUint::from_be_slice(&modulus, wide_bits)
+        .map_err(|e| AmgError::Avb(format!("RSA modulus resize failed: {e}")))?;
+    let n_nz = n_wide
+        .to_nz()
+        .into_option()
+        .ok_or_else(|| AmgError::Avb("RSA modulus is zero".into()))?;
+    let rr_val = r2.rem_vartime(&n_nz);
+    let rr_be = rr_val.to_be_bytes();
+    let rr_trimmed = rr_be
+        .iter()
+        .position(|&b| b != 0)
+        .map_or(&rr_be[..0], |i| &rr_be[i..]);
     let mut rr = vec![0u8; key_bytes];
-    rr[key_bytes - rr_be.len()..].copy_from_slice(&rr_be);
+    rr[key_bytes - rr_trimmed.len()..].copy_from_slice(rr_trimmed);
 
     let mut out = Vec::with_capacity(8 + 2 * key_bytes);
     out.extend_from_slice(&key_bits.to_be_bytes());
@@ -2395,7 +2416,7 @@ fn compute_n0inv(n_low32: u32) -> u32 {
     0u32.wrapping_sub(inv)
 }
 
-fn decode_avb_public_key(pk_bytes: &[u8]) -> Option<RsaPublicKey> {
+fn decode_avb_public_key(pk_bytes: &[u8]) -> Option<PublicKey> {
     if pk_bytes.len() < 8 {
         return None;
     }
@@ -2406,9 +2427,9 @@ fn decode_avb_public_key(pk_bytes: &[u8]) -> Option<RsaPublicKey> {
     if !matches!(key_bits, 2048 | 4096 | 8192) || pk_bytes.len() != 8 + 2 * key_bytes {
         return None;
     }
-    let n = BigUint::from_bytes_be(&pk_bytes[8..8 + key_bytes]);
-    let e = BigUint::from(65537u32);
-    RsaPublicKey::new_with_max_size(n, e, 8192).ok()
+    let n = BoxedUint::from_be_slice(&pk_bytes[8..8 + key_bytes], key_bits as u32).ok()?;
+    let e = BoxedUint::from(65537u32);
+    PublicKey::new_with_size_limits(n, e, 2048..=8192).ok()
 }
 
 // AvbMLDSAPublicKeyHeader holds a big-endian byte count, not RSA modulus bits.
@@ -2518,54 +2539,60 @@ fn sign_blocks(
     Ok((hash, sig))
 }
 
-/// Update only the target Hash descriptor and authentication fields. Re-encoding
-/// the whole auxiliary block could normalize unrelated descriptors and padding.
-pub(crate) fn update_linked_hash(
+/// Outcome of in-place re-signing a linked VBMeta block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LinkedSignOutcome {
+    Unsigned,
+    MatchedOriginal {
+        algorithm: &'static str,
+        key_label: String,
+    },
+    KeyChanged {
+        algorithm: &'static str,
+        original_label: String,
+        new_label: String,
+        fallback_testkey: bool,
+    },
+}
+
+fn resign_linked_vbmeta_inplace(
     bytes: &mut [u8],
-    index: usize,
-    payload: &[u8],
+    vb: &VbmetaImage,
+    aux: usize,
+    end: usize,
     key_path: Option<&Path>,
-    key_option: &str,
-) -> Result<()> {
-    let vb = VbmetaImage::parse(bytes)?;
-    let Some(AvbDescriptor::Hash(h)) = vb.descriptors.get(index) else {
-        return Err(AmgError::Avb("expected linked hash descriptor".into()));
-    };
-    let digest = compute_hash(&h.hash_algorithm, &h.salt, payload)?;
-    if h.image_size == payload.len() as u64 && h.digest == digest {
-        return Ok(());
-    }
-    if h.digest.len() != digest.len() {
-        return Err(AmgError::Avb("unsupported linked digest length".into()));
-    }
-    // parse() has validated all block ranges and the descriptor list.
-    let aux = AVB_VBMETA_HEADER_SIZE + read_u64_be(bytes, 12) as usize;
-    let end = aux + read_u64_be(bytes, 20) as usize;
-    let mut pos = aux + read_u64_be(bytes, 96) as usize;
-    for _ in 0..index {
-        pos += 16 + read_u64_be(bytes, pos + 8) as usize;
-    }
-    let start = pos + 132 + read_u32_be(bytes, pos + 56) as usize + h.salt.len();
-    write_u64_be(bytes, pos + 16, payload.len() as u64);
-    bytes[start..start + digest.len()].copy_from_slice(&digest);
+) -> Result<LinkedSignOutcome> {
     if vb.algorithm == AvbAlgorithmType::None {
-        return Ok(());
-    }
-    let missing = || {
-        AmgError::Avb(format!(
-            "updating {} requires {key_option} matching the original {} public key",
-            h.partition_name,
-            vb.algorithm.as_str()
-        ))
-    };
-    if key_path.is_none() && vb.algorithm.mldsa_key_size().is_none() {
-        return Err(missing());
+        return Ok(LinkedSignOutcome::Unsigned);
     }
     let (alg, key) = resolve_signing_key(vb.algorithm, key_path)?;
-    let key = key.ok_or_else(missing)?;
-    if alg != vb.algorithm || key.public_blob()? != vb.public_key {
-        return Err(missing());
+    let key = key.ok_or_else(|| {
+        AmgError::Avb(format!(
+            "no signing key available for {}",
+            vb.algorithm.as_str()
+        ))
+    })?;
+    if alg != vb.algorithm {
+        return Err(AmgError::Avb(format!(
+            "signing key algorithm {} does not match original {}",
+            alg.as_str(),
+            vb.algorithm.as_str()
+        )));
     }
+    let new_pk = key.public_blob()?;
+    let pk_offset = aux + read_u64_be(bytes, 64) as usize;
+    let pk_size = read_u64_be(bytes, 72) as usize;
+    if new_pk.len() != pk_size || pk_offset + pk_size > end {
+        return Err(AmgError::Avb(format!(
+            "signing key public blob size ({}) does not match original ({pk_size})",
+            new_pk.len()
+        )));
+    }
+    let key_matched = new_pk == vb.public_key;
+    if !key_matched {
+        bytes[pk_offset..pk_offset + pk_size].copy_from_slice(&new_pk);
+    }
+
     let (hash, sig) = sign_blocks(
         vb.algorithm,
         &key,
@@ -2580,10 +2607,96 @@ pub(crate) fn update_linked_hash(
         bytes[start..start + value.len()].copy_from_slice(&value);
     }
     let checked = VbmetaImage::parse(bytes)?;
-    if checked.signature_valid != Some(true) || checked.public_key != vb.public_key {
+    if checked.signature_valid != Some(true) || checked.public_key != new_pk {
         return Err(AmgError::Avb("linked signature verification failed".into()));
     }
-    Ok(())
+
+    let new_info = identify_signing_key(vb.algorithm, &new_pk);
+    if key_matched {
+        Ok(LinkedSignOutcome::MatchedOriginal {
+            algorithm: vb.algorithm.as_str(),
+            key_label: new_info.label,
+        })
+    } else {
+        let orig_info = identify_signing_key(vb.algorithm, &vb.public_key);
+        Ok(LinkedSignOutcome::KeyChanged {
+            algorithm: vb.algorithm.as_str(),
+            original_label: orig_info.label,
+            new_label: new_info.label,
+            fallback_testkey: key_path.is_none(),
+        })
+    }
+}
+
+/// Update only the target Hash descriptor and authentication fields. Re-encoding
+/// the whole auxiliary block could normalize unrelated descriptors and padding.
+pub(crate) fn update_linked_hash(
+    bytes: &mut [u8],
+    index: usize,
+    payload: &[u8],
+    key_path: Option<&Path>,
+) -> Result<LinkedSignOutcome> {
+    let vb = VbmetaImage::parse(bytes)?;
+    let Some(AvbDescriptor::Hash(h)) = vb.descriptors.get(index) else {
+        return Err(AmgError::Avb("expected linked hash descriptor".into()));
+    };
+    let digest = compute_hash(&h.hash_algorithm, &h.salt, payload)?;
+    if h.image_size == payload.len() as u64 && h.digest == digest {
+        return Ok(LinkedSignOutcome::Unsigned);
+    }
+    if h.digest.len() != digest.len() {
+        return Err(AmgError::Avb("unsupported linked digest length".into()));
+    }
+    // parse() has validated all block ranges and the descriptor list.
+    let aux = AVB_VBMETA_HEADER_SIZE + read_u64_be(bytes, 12) as usize;
+    let end = aux + read_u64_be(bytes, 20) as usize;
+    let mut pos = aux + read_u64_be(bytes, 96) as usize;
+    for _ in 0..index {
+        pos += 16 + read_u64_be(bytes, pos + 8) as usize;
+    }
+    let start = pos + 132 + read_u32_be(bytes, pos + 56) as usize + h.salt.len();
+    write_u64_be(bytes, pos + 16, payload.len() as u64);
+    bytes[start..start + digest.len()].copy_from_slice(&digest);
+    resign_linked_vbmeta_inplace(bytes, &vb, aux, end, key_path)
+}
+
+/// Update only the target ChainPartition descriptor's public key and re-sign in-place.
+pub(crate) fn update_linked_chain_pubkey(
+    bytes: &mut [u8],
+    index: usize,
+    new_child_pk: &[u8],
+    key_path: Option<&Path>,
+) -> Result<LinkedSignOutcome> {
+    let vb = VbmetaImage::parse(bytes)?;
+    let Some(AvbDescriptor::ChainPartition(cp)) = vb.descriptors.get(index) else {
+        return Err(AmgError::Avb(
+            "expected linked chain_partition descriptor".into(),
+        ));
+    };
+    if cp.public_key == new_child_pk {
+        return Ok(LinkedSignOutcome::Unsigned);
+    }
+    if cp.public_key.len() != new_child_pk.len() {
+        return Err(AmgError::Avb(format!(
+            "chained public key size ({}) does not match original ({})",
+            new_child_pk.len(),
+            cp.public_key.len()
+        )));
+    }
+    let aux = AVB_VBMETA_HEADER_SIZE + read_u64_be(bytes, 12) as usize;
+    let end = aux + read_u64_be(bytes, 20) as usize;
+    let mut pos = aux + read_u64_be(bytes, 96) as usize;
+    for _ in 0..index {
+        pos += 16 + read_u64_be(bytes, pos + 8) as usize;
+    }
+    let part_len = read_u32_be(bytes, pos + 20) as usize;
+    let pk_len = read_u32_be(bytes, pos + 24) as usize;
+    let pk_start = pos + 92 + part_len;
+    if pk_len != new_child_pk.len() || pk_start + pk_len > end {
+        return Err(AmgError::Avb("invalid chain_partition public key range".into()));
+    }
+    bytes[pk_start..pk_start + pk_len].copy_from_slice(new_child_pk);
+    resign_linked_vbmeta_inplace(bytes, &vb, aux, end, key_path)
 }
 
 fn parse_descriptors(data: &[u8]) -> Result<Vec<AvbDescriptor>> {
@@ -2898,7 +3011,7 @@ mod tests {
             assert_eq!(parsed.descriptors.len(), 1);
             if alg.mldsa_key_size().is_some() {
                 let mut updated = bytes;
-                update_linked_hash(&mut updated, 0, b"edited payload", None, "--key").unwrap();
+                update_linked_hash(&mut updated, 0, b"edited payload", None).unwrap();
                 let checked = VbmetaImage::parse(&updated).unwrap();
                 assert_eq!(checked.signature_valid, Some(true));
                 assert_eq!(checked.public_key, parsed.public_key);

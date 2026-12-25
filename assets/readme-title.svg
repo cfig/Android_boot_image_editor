@@ -1,12 +1,81 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="560" height="44" viewBox="0 0 560 44">
-  <title>Android Boot Image Editor (amg)</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="620" height="54" viewBox="0 0 620 54">
+  <title>amg — android boot image editor</title>
   <style>
-    text { fill: #24292f; }
-    .accent { fill: #cf222e; }
+    .dot { fill: #1f2328; }
+    .sub { fill: #24292f; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 27px; font-weight: 400; letter-spacing: -0.4px; }
+    .accent { fill: #cf222e; font-weight: 600; }
+    .dash { fill: #8c959f; }
     @media (prefers-color-scheme: dark) {
-      text { fill: #f0f6fc; }
+      .dot { fill: #f0f6fc; }
+      .sub { fill: #e6edf3; }
       .accent { fill: #ff7b72; }
+      .dash { fill: #6e7681; }
     }
   </style>
-  <text x="0" y="33" font-family="DejaVu Sans, sans-serif" font-size="30" font-weight="bold"><tspan class="accent">A</tspan>ndroid Boot I<tspan class="accent">m</tspan>a<tspan class="accent">g</tspan>e Editor (amg)</text>
+  <g class="dot">
+    <circle cx="10.6" cy="11.0" r="1.95"/>
+    <circle cx="15.2" cy="11.0" r="1.95"/>
+    <circle cx="19.8" cy="11.0" r="1.95"/>
+    <circle cx="24.4" cy="11.0" r="1.95"/>
+    <circle cx="29.0" cy="11.0" r="1.95"/>
+    <circle cx="33.6" cy="15.6" r="1.95"/>
+    <circle cx="15.2" cy="20.2" r="1.95"/>
+    <circle cx="19.8" cy="20.2" r="1.95"/>
+    <circle cx="24.4" cy="20.2" r="1.95"/>
+    <circle cx="29.0" cy="20.2" r="1.95"/>
+    <circle cx="33.6" cy="20.2" r="1.95"/>
+    <circle cx="10.6" cy="24.8" r="1.95"/>
+    <circle cx="33.6" cy="24.8" r="1.95"/>
+    <circle cx="10.6" cy="29.4" r="1.95"/>
+    <circle cx="29.0" cy="29.4" r="1.95"/>
+    <circle cx="33.6" cy="29.4" r="1.95"/>
+    <circle cx="15.2" cy="34.0" r="1.95"/>
+    <circle cx="19.8" cy="34.0" r="1.95"/>
+    <circle cx="24.4" cy="34.0" r="1.95"/>
+    <circle cx="33.6" cy="34.0" r="1.95"/>
+    <circle cx="42.3" cy="11.0" r="1.95"/>
+    <circle cx="51.5" cy="11.0" r="1.95"/>
+    <circle cx="56.1" cy="11.0" r="1.95"/>
+    <circle cx="65.3" cy="11.0" r="1.95"/>
+    <circle cx="69.9" cy="11.0" r="1.95"/>
+    <circle cx="42.3" cy="15.6" r="1.95"/>
+    <circle cx="46.9" cy="15.6" r="1.95"/>
+    <circle cx="60.7" cy="15.6" r="1.95"/>
+    <circle cx="74.5" cy="15.6" r="1.95"/>
+    <circle cx="42.3" cy="20.2" r="1.95"/>
+    <circle cx="60.7" cy="20.2" r="1.95"/>
+    <circle cx="79.1" cy="20.2" r="1.95"/>
+    <circle cx="42.3" cy="24.8" r="1.95"/>
+    <circle cx="60.7" cy="24.8" r="1.95"/>
+    <circle cx="79.1" cy="24.8" r="1.95"/>
+    <circle cx="42.3" cy="29.4" r="1.95"/>
+    <circle cx="60.7" cy="29.4" r="1.95"/>
+    <circle cx="79.1" cy="29.4" r="1.95"/>
+    <circle cx="42.3" cy="34.0" r="1.95"/>
+    <circle cx="60.7" cy="34.0" r="1.95"/>
+    <circle cx="79.1" cy="34.0" r="1.95"/>
+    <circle cx="97.1" cy="11.0" r="1.95"/>
+    <circle cx="101.7" cy="11.0" r="1.95"/>
+    <circle cx="106.3" cy="11.0" r="1.95"/>
+    <circle cx="110.9" cy="11.0" r="1.95"/>
+    <circle cx="92.5" cy="15.6" r="1.95"/>
+    <circle cx="115.5" cy="15.6" r="1.95"/>
+    <circle cx="92.5" cy="20.2" r="1.95"/>
+    <circle cx="115.5" cy="20.2" r="1.95"/>
+    <circle cx="92.5" cy="24.8" r="1.95"/>
+    <circle cx="110.9" cy="24.8" r="1.95"/>
+    <circle cx="115.5" cy="24.8" r="1.95"/>
+    <circle cx="97.1" cy="29.4" r="1.95"/>
+    <circle cx="101.7" cy="29.4" r="1.95"/>
+    <circle cx="106.3" cy="29.4" r="1.95"/>
+    <circle cx="115.5" cy="29.4" r="1.95"/>
+    <circle cx="115.5" cy="34.0" r="1.95"/>
+    <circle cx="92.5" cy="38.6" r="1.95"/>
+    <circle cx="115.5" cy="38.6" r="1.95"/>
+    <circle cx="97.1" cy="43.2" r="1.95"/>
+    <circle cx="101.7" cy="43.2" r="1.95"/>
+    <circle cx="106.3" cy="43.2" r="1.95"/>
+    <circle cx="110.9" cy="43.2" r="1.95"/>
+  </g>
+  <text x="136.2" y="35" class="sub"><tspan class="dash">— </tspan><tspan class="accent">a</tspan>ndroid boot i<tspan class="accent">m</tspan>a<tspan class="accent">g</tspan>e editor</text>
 </svg>

@@ -1,0 +1,20 @@
+{
+  "name": "amg",
+  "version": "0.5.0",
+  "description": "Inspect, unpack, edit, repack, sign, and verify Android boot, init_boot, vendor_boot, vbmeta, dtbo, DTB, ramdisk, sparse, misc, and OTA images with the zero-dependency amg CLI.",
+  "author": {
+    "name": "cfig"
+  },
+  "homepage": "https://github.com/cfig/Android_boot_image_editor",
+  "repository": "https://github.com/cfig/Android_boot_image_editor",
+  "license": "Apache-2.0",
+  "keywords": [
+    "android",
+    "boot-image",
+    "avb",
+    "vbmeta",
+    "ramdisk",
+    "ota",
+    "firmware"
+  ]
+}
